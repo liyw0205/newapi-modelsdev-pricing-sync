@@ -101,7 +101,6 @@ class PlanTests(unittest.TestCase):
                            {"aliases": {"test-model-free": "openai/test-model"}},
                            {"test-model-free": [{"target": "test-model"}]})
         self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 0)
-        self.assertFalse(result["checks"])
 
     def test_free_rule_preserves_exclusions_billing_protection_and_version_checks(self):
         current = entry(name="unknown-free")
@@ -141,29 +140,30 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(result["changes"][0]["model_name"], "auto")
         self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 1)
 
-    def test_redirect_can_inherit_explicit_newapi_prices_and_guard_version(self):
+    def test_redirect_never_inherits_explicit_newapi_prices(self):
         alias = entry(name="auto")
         target = entry({"ModelRatio": 0.02, "CompletionRatio": 4, "CacheRatio": 0.135}, "custom-real-model")
         result = make_plan([alias], catalog(), {}, {"auto": [{"channel_id": 1, "target": "custom-real-model"}]},
                            {"custom-real-model": target})
-        self.assertEqual(result["changes"][0]["pricing"], target["configured"])
-        self.assertEqual(result["matched"][0]["source"], "newapi/custom-real-model")
-        self.assertEqual(result["checks"][0]["expected_version"], target["version"])
+        self.assertFalse(result["changes"])
+        self.assertFalse(result["matched"])
+        self.assertIn("models.dev", result["skipped"][0]["reason"])
 
-    def test_prefix_can_inherit_existing_canonical_price(self):
+    def test_prefix_never_inherits_existing_canonical_price(self):
         alias = entry(name="provider/[tag]custom-real-model")
         target = entry({"ModelRatio": 0.03, "CompletionRatio": 3}, "custom-real-model")
         result = make_plan([alias], catalog(), {}, references={"custom-real-model": target})
-        self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 0.03)
+        self.assertFalse(result["changes"])
+        self.assertIn("models.dev", result["skipped"][0]["reason"])
 
-    def test_alias_is_deferred_if_copied_target_is_repriced_in_same_batch(self):
+    def test_unlisted_alias_target_is_skipped_even_when_target_is_repriced(self):
         alias = entry(name="auto")
         target = entry({"ModelRatio": 0.02, "CompletionRatio": 4}, "custom-real-model")
         routes = {"auto": [{"target": "custom-real-model"}], "custom-real-model": [{"target": "test-model"}]}
         result = make_plan([alias, target], catalog(), {}, routes)
         self.assertEqual([change["model_name"] for change in result["changes"]], ["custom-real-model"])
         self.assertEqual(result["skipped"][0]["model"], "auto")
-        self.assertFalse(result["checks"])
+        self.assertIn("models.dev", result["skipped"][0]["reason"])
 
     def test_redirect_never_copies_generic_self_use_default(self):
         alias = entry(name="auto")
@@ -214,7 +214,6 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 1)
         self.assertEqual(result["matched"][0]["selected_channel_id"], 2)
         self.assertIn("free redirect target", result["matched"][0]["targets"][0]["error"])
-        self.assertFalse(result["checks"])
 
     def test_all_failed_free_or_unsupported_targets_leave_alias_unchanged(self):
         routes = {"auto": [{"target": "unknown"}, {"target": "custom-free"},
@@ -226,15 +225,42 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(len(result["skipped"][0]["targets"]), 4)
         self.assertTrue(all(detail.get("error") for detail in result["skipped"][0]["targets"]))
 
-    def test_only_selected_reference_is_guarded(self):
-        first = entry({"ModelRatio": 0.03, "CompletionRatio": 3}, "custom-first")
-        other = entry({"ModelRatio": 0.02, "CompletionRatio": 4}, "custom-other")
-        routes = {"auto": [{"channel_id": 1, "target": "custom-first"},
-                            {"channel_id": 2, "target": "custom-other"}]}
-        result = make_plan([entry(name="auto")], catalog(), {}, routes,
-                           {"custom-first": first, "custom-other": other})
-        self.assertEqual(result["changes"][0]["pricing"], first["configured"])
-        self.assertEqual([check["model_name"] for check in result["checks"]], ["custom-first"])
+    def test_configured_prices_never_override_official_target_prices(self):
+        first = entry({"ModelRatio": 0.03, "CompletionRatio": 3}, "test-model")
+        other = entry({"ModelRatio": 0.02, "CompletionRatio": 4}, "other-model")
+        source = catalog()
+        source["openai"]["models"]["other-model"] = {"id": "other-model", "cost": {"input": 5, "output": 10}}
+        routes = {"auto": [{"channel_id": 2, "priority": 5, "target": "other-model"},
+                            {"channel_id": 1, "target": "test-model"}]}
+        result = make_plan([entry(name="auto")], source, {}, routes,
+                           {"test-model": first, "other-model": other})
+        self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 2.5)
+        self.assertEqual(result["matched"][0]["source"], "openai/other-model")
+
+    def test_missing_official_target_skips_existing_price_and_tries_next_channel(self):
+        custom = entry({"ModelRatio": 0.02, "CompletionRatio": 4}, "custom-model")
+        routes = {"auto": [{"channel_id": 1, "priority": 10, "target": "custom-model"},
+                            {"channel_id": 2, "target": "test-model"}]}
+        result = make_plan([entry(name="auto")], catalog(), {}, routes, {"custom-model": custom})
+        self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 1)
+        self.assertEqual(result["matched"][0]["selected_channel_id"], 2)
+        self.assertIn("models.dev", result["matched"][0]["targets"][0]["error"])
+
+    def test_catalog_target_does_not_require_configured_price_or_version(self):
+        target = entry(name="test-model")
+        target.pop("version")
+        target["effective"] = {"ModelRatio": 37.5}
+        result = make_plan([entry(name="auto")], catalog(), {}, {"auto": [{"target": "test-model"}]},
+                           {"test-model": target})
+        self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 1)
+
+    def test_alias_and_target_get_official_prices_in_same_batch(self):
+        alias = entry(name="auto")
+        target = entry({"ModelRatio": 0.02, "CompletionRatio": 4})
+        result = make_plan([alias, target], catalog(), {}, {"auto": [{"target": "test-model"}]})
+        self.assertEqual([change["model_name"] for change in result["changes"]], ["auto", "test-model"])
+        self.assertTrue(all(change["pricing"]["ModelRatio"] == 1 for change in result["changes"]))
+        self.assertFalse(result["skipped"])
 
     def test_unselected_target_repricing_does_not_defer_alias(self):
         alias = entry(name="auto")
@@ -244,7 +270,6 @@ class PlanTests(unittest.TestCase):
                   "custom-other": [{"target": "test-model"}]}
         result = make_plan([alias, other], catalog(), {}, routes)
         self.assertEqual([change["model_name"] for change in result["changes"]], ["auto", "custom-other"])
-        self.assertFalse(result["checks"])
         self.assertFalse(result["skipped"])
 
     def test_explicit_override_can_resolve_cross_channel_conflicts(self):
@@ -294,11 +319,13 @@ class IntegrationTests(unittest.TestCase):
             conn.execute("INSERT INTO channels (id, status, model_mapping) VALUES (1, 1, '{}')")
         self.saved = entry({"AudioRatio": 3})
         self.entries = {"test-model": self.saved}
+        self.source = catalog()
+        self.patch_changes = []
         self.patches = 0
         self.conflict = False
         self.bad_snapshot = False
         self.source_failure = False
-        self.mutate_reference = False
+        self.mutate_target = False
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -307,7 +334,7 @@ class IntegrationTests(unittest.TestCase):
 
             def do_GET(self):
                 if self.path == "/catalog":
-                    payload = catalog()
+                    payload = owner.source
                     status = 503 if owner.source_failure else 200
                 else:
                     if self.headers.get("Authorization") != "Bearer test-token":
@@ -324,9 +351,10 @@ class IntegrationTests(unittest.TestCase):
             def do_PATCH(self):
                 owner.patches += 1
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                if owner.mutate_reference:
-                    owner.entries["custom-real-model"]["version"] = "concurrently-changed"
-                    owner.entries["custom-real-model"]["configured"]["ModelRatio"] = 7
+                owner.patch_changes = payload["changes"]
+                if owner.mutate_target:
+                    owner.entries["official-real-model"]["version"] = "concurrently-changed"
+                    owner.entries["official-real-model"]["configured"]["ModelRatio"] = 7
                 if owner.conflict or any(change["expected_version"] != owner.entries[change["model_name"]]["version"]
                                          for change in payload["changes"]):
                     self.send_response(409)
@@ -398,18 +426,33 @@ class IntegrationTests(unittest.TestCase):
                 self.syncer.run(apply=True)
         self.assertEqual(self.patches, 0)
 
-    def redirected_alias(self):
+    def redirected_alias(self, target="official-real-model"):
         with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute("UPDATE channels SET model_mapping = ?", (json.dumps({"test-model": "custom-real-model"}),))
-        self.entries["custom-real-model"] = entry({"ModelRatio": 0.02, "CompletionRatio": 4}, "custom-real-model")
+            conn.execute("UPDATE channels SET model_mapping = ?", (json.dumps({"test-model": target}),))
+        self.entries[target] = entry({"ModelRatio": 0.02, "CompletionRatio": 4}, target)
+        if target == "official-real-model":
+            model = copy.deepcopy(self.source["openai"]["models"]["test-model"])
+            model["id"] = target
+            self.source["openai"]["models"][target] = model
 
-    def test_redirect_target_not_in_abilities_is_loaded_and_copied(self):
+    def test_redirect_target_not_in_abilities_gets_catalog_price_not_existing_price(self):
         self.redirected_alias()
         result = self.syncer.run(apply=True)
         self.assertEqual(result["updated"], 1)
-        self.assertEqual(self.saved["configured"]["ModelRatio"], 0.02)
+        self.assertEqual(self.saved["configured"]["ModelRatio"], 1)
         self.assertEqual(result["models"], 1)
-        self.assertEqual(result["matched"][0]["source"], "newapi/custom-real-model")
+        self.assertEqual(result["matched"][0]["source"], "openai/official-real-model")
+        self.assertEqual([change["model_name"] for change in self.patch_changes], ["test-model"])
+        self.assertEqual(self.entries["official-real-model"]["configured"]["ModelRatio"], 0.02)
+
+    def test_missing_catalog_target_never_copies_existing_price_or_writes(self):
+        self.redirected_alias("custom-real-model")
+        old = copy.deepcopy(self.saved)
+        result = self.syncer.run(apply=True)
+        self.assertEqual(result["updated"], 0)
+        self.assertEqual(self.patches, 0)
+        self.assertEqual(self.saved, old)
+        self.assertIn("models.dev", result["skipped"][0]["reason"])
 
     def test_cross_channel_success_and_free_prices_are_written_idempotently(self):
         self.redirected_alias()
@@ -425,20 +468,19 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.patches, 0)
         result = self.syncer.run(apply=True)
         self.assertEqual(result["updated"], 2)
-        self.assertEqual(self.saved["configured"]["ModelRatio"], 0.02)
+        self.assertEqual(self.saved["configured"]["ModelRatio"], 1)
         self.assertEqual(free["configured"]["ModelRatio"], 0)
         self.assertEqual(next(item for item in result["matched"] if item["model"] == "test-model")["selected_channel_id"], 1)
         self.assertEqual(self.syncer.run(apply=True)["updated"], 0)
         self.assertEqual(self.patches, 1)
+        self.assertEqual({change["model_name"] for change in self.patch_changes}, {"test-model", "provider/custom-free"})
 
-    def test_concurrent_reference_edit_is_not_overwritten(self):
+    def test_concurrent_target_price_edit_neither_overrides_nor_blocks_catalog_price(self):
         self.redirected_alias()
-        self.mutate_reference = True
-        old = copy.deepcopy(self.saved)
-        with self.assertRaisesRegex(SyncError, "409"):
-            self.syncer.run(apply=True)
-        self.assertEqual(self.saved, old)
-        self.assertEqual(self.entries["custom-real-model"]["configured"]["ModelRatio"], 7)
+        self.mutate_target = True
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 1)
+        self.assertEqual(self.saved["configured"]["ModelRatio"], 1)
+        self.assertEqual(self.entries["official-real-model"]["configured"]["ModelRatio"], 7)
 
 
 class RouteTests(unittest.TestCase):

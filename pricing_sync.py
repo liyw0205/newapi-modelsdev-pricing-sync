@@ -215,41 +215,17 @@ def catalog_price(name, index, qualified):
         provider, source_model, _ = candidates[0]
         return {"source": provider + "/" + source_model, "matched_name": variant,
                 "model_id": source_model, "prices": prices}
-    raise NoModelMatch("no authoritative model match after removing leading tags/namespaces")
+    raise NoModelMatch("no models.dev model match after removing leading tags/namespaces")
 
 
 def target_price(name, original, index, qualified, references):
-    variants = model_name_variants(name)
     # A redirected model with custom billing must not be converted to a flat alias price.
     if name != original and name in references:
         check_ratio_billing(references[name])
-    try:
-        result = catalog_price(name, index, qualified)
-        if result["model_id"] != original and result["model_id"] in references:
-            check_ratio_billing(references[result["model_id"]])
-        return result
-    except NoModelMatch:
-        for variant in variants:
-            if variant == original:
-                continue
-            target = references.get(variant)
-            if not target or "ModelRatio" not in (target.get("configured") or {}):
-                continue
-            check_ratio_billing(target)
-            configured = target["configured"]
-            effective = target.get("effective") or {}
-            prices = {"ModelRatio": number(configured["ModelRatio"], "configured target ModelRatio")}
-            for key in ["CompletionRatio", "CacheRatio", "CreateCacheRatio"]:
-                value = effective.get(key, configured.get(key))
-                if value is not None:
-                    prices[key] = number(value, "configured target " + key)
-            if "CompletionRatio" not in prices:
-                raise SyncError("redirect target has no reliable completion ratio")
-            if not isinstance(target.get("version"), str) or not target["version"]:
-                raise SyncError("redirect target is missing its pricing version")
-            return {"source": "newapi/" + variant, "matched_name": variant, "prices": prices,
-                    "reference": target}
-        raise NoModelMatch("no models.dev price or explicitly configured target token price") from None
+    result = catalog_price(name, index, qualified)
+    if result["model_id"] != original and result["model_id"] in references:
+        check_ratio_billing(references[result["model_id"]])
+    return result
 
 
 def make_plan(entries, catalog, config, routes=None, references=None):
@@ -258,7 +234,6 @@ def make_plan(entries, catalog, config, routes=None, references=None):
     excluded = set(config.get("exclude_models", []))
     routes = routes or {}
     references = references or {entry["model_name"]: entry for entry in entries}
-    dependencies = {}
     changes, skipped, matched = [], [], []
     for entry in entries:
         name = entry["model_name"]
@@ -291,7 +266,7 @@ def make_plan(entries, catalog, config, routes=None, references=None):
                         if is_free_model(route["target"]):
                             raise SyncError("free redirect target excluded for non-free model")
                         candidate = target_price(route["target"], name, index, qualified, references)
-                        detail.update({key: value for key, value in candidate.items() if key != "reference"})
+                        detail.update(candidate)
                         detail["selected"] = resolution is None
                         if resolution is None:
                             resolution = candidate
@@ -302,7 +277,7 @@ def make_plan(entries, catalog, config, routes=None, references=None):
                 if resolution is None:
                     if len(details) == 1:
                         raise SyncError(details[0]["error"])
-                    raise SyncError("no channel target has a reliable non-free token price; model left unchanged")
+                    raise SyncError("no channel target has a supported non-free models.dev price; model left unchanged")
             prices = resolution["prices"]
             draft = copy.deepcopy(old)
             draft.update(prices)
@@ -314,7 +289,6 @@ def make_plan(entries, catalog, config, routes=None, references=None):
                 if not isinstance(version, str) or not version:
                     raise SyncError("missing pricing version")
                 changes.append({"model_name": name, "expected_version": version, "pricing": draft})
-                dependencies[name] = [resolution["reference"]] if resolution.get("reference") else []
             match = {"model": name, "source": resolution["source"],
                      "prices": prices, "changed": changed, "targets": details}
             if selected_channel_id is not None:
@@ -322,23 +296,7 @@ def make_plan(entries, catalog, config, routes=None, references=None):
             matched.append(match)
         except SyncError as exc:
             skipped.append({"model": name, "reason": str(exc), "targets": details})
-    # No-op version checks keep copied target prices consistent with the same atomic write.
-    planned = {change["model_name"]: change for change in changes}
-    deferred = {name for name, targets in dependencies.items() if any(
-        target["model_name"] in planned and planned[target["model_name"]]["pricing"] != target["configured"]
-        for target in targets)}
-    if deferred:
-        for item in matched:
-            if item["model"] in deferred:
-                skipped.append({"model": item["model"], "reason": "referenced target is repriced in this batch; alias deferred",
-                                "targets": item["targets"]})
-        changes = [change for change in changes if change["model_name"] not in deferred]
-        matched = [item for item in matched if item["model"] not in deferred]
-    changed_names = {change["model_name"] for change in changes}
-    guards = {target["model_name"]: {"model_name": target["model_name"], "expected_version": target["version"],
-              "pricing": target["configured"]} for name in changed_names for target in dependencies.get(name, [])}
-    checks = [guard for name, guard in guards.items() if name not in changed_names]
-    return {"changes": changes, "checks": checks, "matched": matched, "skipped": skipped}
+    return {"changes": changes, "matched": matched, "skipped": skipped}
 
 
 class PricingSync:
@@ -438,9 +396,9 @@ class PricingSync:
                 if apply and plan["changes"]:
                     backup_name = "pricing-before-" + datetime.now(SHANGHAI).strftime("%Y%m%d-%H%M%S-%f") + ".json"
                     json_write(self.state_dir / "backups" / backup_name,
-                               {"entries": list(references.values()), "changes": plan["changes"], "checks": plan["checks"]})
+                               {"entries": list(references.values()), "changes": plan["changes"]})
                     report["backup"] = "backups/" + backup_name
-                    self.api(config, "/api/option/model_pricing", "PATCH", {"changes": plan["changes"] + plan["checks"]})
+                    self.api(config, "/api/option/model_pricing", "PATCH", {"changes": plan["changes"]})
                     report["updated"] = len(plan["changes"])
                     saved = {entry["model_name"]: entry for entry in
                              self.snapshot(config, [change["model_name"] for change in plan["changes"]])}
