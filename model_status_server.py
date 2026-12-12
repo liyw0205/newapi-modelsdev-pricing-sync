@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""Minimal Futu-compatible model-status embed API for official NewAPI."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import sqlite3
+import threading
+import time
+from collections import defaultdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+from pricing_sync import PricingSync
+
+DB_PATH = os.environ.get("DB_PATH", "/data/one-api.db")
+LISTEN_HOST = os.environ.get("LISTEN_HOST", "0.0.0.0")
+LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
+CACHE_LOCK = threading.Lock()
+CACHE: Dict[str, Any] = {"key": "", "expires_at": 0.0, "data": []}
+
+LOG_TYPE_CONSUME = 2
+LOG_TYPE_ERROR = 5
+
+
+def now_ts() -> int:
+    return int(time.time())
+
+
+def connect_ro() -> sqlite3.Connection:
+    uri = f"file:{DB_PATH}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=30, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA query_only=ON")
+    except sqlite3.Error:
+        pass
+    return conn
+
+
+def option_map(conn: sqlite3.Connection) -> Dict[str, str]:
+    rows = conn.execute("SELECT key, value FROM options").fetchall()
+    return {str(r["key"]): str(r["value"] or "") for r in rows}
+
+
+def opt_bool(options: Dict[str, str], key: str, default: bool = False) -> bool:
+    raw = options.get(key)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def opt_int(options: Dict[str, str], key: str, default: int) -> int:
+    raw = options.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        return int(float(raw))
+    except ValueError:
+        return default
+
+
+def opt_float(options: Dict[str, str], key: str, default: float) -> float:
+    raw = options.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def opt_json(options: Dict[str, str], key: str, default: Any) -> Any:
+    raw = options.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return default
+
+
+def rounded_percent(value: float) -> float:
+    return round(value * 100) / 100.0
+
+
+def thresholds(options: Dict[str, str]) -> Tuple[float, float]:
+    green = opt_float(options, "enhancement_setting.model_status_green_threshold", 95.0)
+    yellow = opt_float(options, "enhancement_setting.model_status_yellow_threshold", 80.0)
+    if green <= 0 or green > 100:
+        green = 95.0
+    if yellow <= 0 or yellow > 100:
+        yellow = 80.0
+    if green < yellow:
+        green = yellow
+    return green, yellow
+
+
+def slot_minutes(options: Dict[str, str]) -> int:
+    minutes = opt_int(options, "enhancement_setting.model_status_slot_minutes", 30)
+    if minutes <= 0:
+        minutes = 30
+    return max(5, min(24 * 60, minutes))
+
+
+def refresh_seconds(options: Dict[str, str]) -> int:
+    seconds = opt_int(options, "enhancement_setting.model_status_refresh_seconds", 1800)
+    if seconds < 1800:
+        seconds = 1800
+    return min(24 * 60 * 60, seconds)
+
+
+def hide_threshold(options: Dict[str, str]) -> int:
+    return max(0, opt_int(options, "enhancement_setting.model_status_request_count_hide_threshold", 2))
+
+
+def window_minutes(options: Dict[str, str]) -> int:
+    # 0 = today; otherwise minutes. Stored value 1440 means 24h in current DB.
+    return opt_int(options, "enhancement_setting.model_status_time_window_mins", 1440)
+
+
+def window_key_from_minutes(minutes: int) -> str:
+    if minutes <= 0:
+        return "today"
+    if minutes <= 24 * 60:
+        return "24h"
+    if minutes <= 7 * 24 * 60:
+        return "7d"
+    return "30d"
+
+
+def resolve_window(minutes: int, slot_secs: int) -> Dict[str, Any]:
+    end = now_ts()
+    key = window_key_from_minutes(minutes)
+    if minutes <= 0:
+        local = time.localtime(end)
+        start = int(time.mktime((local.tm_year, local.tm_mon, local.tm_mday, 0, 0, 0, 0, 0, -1)))
+        seconds = max(1, end - start)
+        slot_count = max(1, int(math.ceil(seconds / slot_secs)))
+        label = "今日"
+        mins = max(1, int(math.ceil(seconds / 60)))
+    else:
+        start = end - minutes * 60
+        slot_count = max(1, int(math.ceil((end - start) / slot_secs)))
+        label = key
+        mins = minutes
+        if key == "24h":
+            label = "24h"
+        elif key == "7d":
+            label = "7天"
+        elif key == "30d":
+            label = "30天"
+    return {
+        "key": key,
+        "label": label,
+        "start": start,
+        "end": end,
+        "slot_count": slot_count,
+        "slot_seconds": slot_secs,
+        "minutes": mins,
+    }
+
+
+def status_color(success_rate: float, total: int, green: float, yellow: float) -> str:
+    if total == 0 or success_rate >= green:
+        return "green"
+    if success_rate >= yellow:
+        return "yellow"
+    return "red"
+
+
+def legacy_status(color: str) -> str:
+    return {"green": "healthy", "yellow": "degraded", "red": "outage"}.get(color, "unknown")
+
+
+def parse_frt(other: str) -> float:
+    other = (other or "").strip()
+    if not other:
+        return 0.0
+    try:
+        data = json.loads(other)
+    except json.JSONDecodeError:
+        return 0.0
+    frt = data.get("frt")
+    try:
+        value = float(frt)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if value > 0 else 0.0
+
+
+def output_speed(completion_tokens: int, use_time: int, is_stream: int, frt_ms: float) -> float:
+    if completion_tokens <= 0 or use_time <= 0:
+        return 0.0
+    duration = float(use_time)
+    if is_stream and frt_ms > 0:
+        first = frt_ms / 1000.0
+        if 0 < first < duration:
+            duration -= first
+    if duration <= 0:
+        return 0.0
+    return completion_tokens / duration
+
+
+def ignored_error_keywords(options: Dict[str, str]) -> List[str]:
+    if not opt_bool(options, "enhancement_setting.model_status_ignore_error_keywords_enabled", False):
+        return []
+    raw = opt_json(options, "enhancement_setting.model_status_ignored_error_keywords", [])
+    if not isinstance(raw, list):
+        return []
+    out: List[str] = []
+    seen = set()
+    for item in raw:
+        text = str(item or "").strip().lower()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
+def should_ignore_error(content: str, other: str, keywords: List[str]) -> bool:
+    if not keywords:
+        return False
+    hay = f"{content or ''}\n{other or ''}".lower()
+    return any(k in hay for k in keywords)
+
+
+def load_targets(conn: sqlite3.Connection, options: Dict[str, str]) -> List[Tuple[str, str]]:
+    usable = opt_json(options, "UserUsableGroups", {})
+    if not isinstance(usable, dict):
+        usable = {}
+    usable_keys = {str(k) for k in usable.keys()}
+
+    display_raw = options.get("group_ratio_setting.group_display")
+    display_map: Optional[Dict[str, bool]]
+    if display_raw:
+        parsed = opt_json(options, "group_ratio_setting.group_display", None)
+        if isinstance(parsed, dict):
+            display_map = {str(k): bool(v) for k, v in parsed.items()}
+        else:
+            display_map = {"default": True, "vip": True, "svip": True}
+    else:
+        # Official image usually has no group_display option.
+        # Fall back to all usable groups so the about page is useful.
+        display_map = None
+
+    rows = conn.execute(
+        """
+        SELECT abilities."group" AS grp, abilities.model AS model
+        FROM abilities
+        JOIN channels ON channels.id = abilities.channel_id
+        WHERE abilities.enabled = 1 AND channels.status = 1
+        """
+    ).fetchall()
+
+    seen = set()
+    targets: List[Tuple[str, str]] = []
+    for row in rows:
+        group = (row["grp"] or "default").strip() or "default"
+        model = (row["model"] or "").strip()
+        if not model:
+            continue
+        if usable_keys and group not in usable_keys:
+            continue
+        if display_map is None:
+            # No explicit display map: allow all usable groups.
+            pass
+        elif not display_map.get(group, False):
+            continue
+        key = (group, model)
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append(key)
+    targets.sort(key=lambda x: (x[0], x[1]))
+    return targets
+
+
+def empty_status(group: str, model: str, window: Dict[str, Any], green: float, yellow: float) -> Dict[str, Any]:
+    slots = []
+    for i in range(window["slot_count"]):
+        start = window["start"] + i * window["slot_seconds"]
+        end = start + window["slot_seconds"]
+        if i == window["slot_count"] - 1 or end > window["end"]:
+            end = window["end"]
+        slots.append(
+            {
+                "slot": i,
+                "start_time": start,
+                "end_time": end,
+                "total_requests": 0,
+                "success_count": 0,
+                "error_count": 0,
+                "success_rate": 100.0,
+                "status": "green",
+            }
+        )
+    return {
+        "model_name": model,
+        "group": group,
+        "group_name": group,
+        "display_name": model,
+        "time_window": window["key"],
+        "total_requests": 0,
+        "success_count": 0,
+        "error_count": 0,
+        "success_rate": 100.0,
+        "current_status": "green",
+        "slot_data": slots,
+        "generated_at": now_ts(),
+        "status": "healthy",
+        "requests": 0,
+        "error_rate": 0.0,
+        "quota": 0,
+        "avg_use_time": 0.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "recent_avg_first_response_time": 0.0,
+        "recent_avg_output_token_speed": 0.0,
+        "last_request_at": 0,
+        "time_window_minutes": window["minutes"],
+    }
+
+
+def build_statuses() -> List[Dict[str, Any]]:
+    conn = connect_ro()
+    try:
+        options = option_map(conn)
+        if not opt_bool(options, "enhancement_setting.public_embed_enabled", True):
+            raise PermissionError("public embed disabled")
+
+        green, yellow = thresholds(options)
+        slot_mins = slot_minutes(options)
+        win_mins = window_minutes(options)
+        window = resolve_window(win_mins, slot_mins * 60)
+        hide = hide_threshold(options)
+        keywords = ignored_error_keywords(options)
+        targets = load_targets(conn, options)
+        target_set = set(targets)
+
+        rows = conn.execute(
+            """
+            SELECT model_name, "group" AS grp, type, created_at, quota,
+                   prompt_tokens, completion_tokens, use_time, is_stream,
+                   content, other
+            FROM logs
+            WHERE created_at >= ? AND created_at <= ?
+              AND type IN (?, ?)
+              AND model_name IS NOT NULL
+              AND model_name <> ''
+            """,
+            (window["start"], window["end"], LOG_TYPE_CONSUME, LOG_TYPE_ERROR),
+        ).fetchall()
+
+        # recent metrics: last 10 consume logs per target overall (not limited by window in Futu)
+        recent_rows = conn.execute(
+            """
+            SELECT model_name, "group" AS grp, created_at, completion_tokens, use_time, is_stream, other
+            FROM logs
+            WHERE type = ?
+              AND model_name IS NOT NULL
+              AND model_name <> ''
+            ORDER BY created_at DESC, id DESC
+            LIMIT 5000
+            """,
+            (LOG_TYPE_CONSUME,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    bucket: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for group, model in targets:
+        bucket[(group, model)] = empty_status(group, model, window, green, yellow)
+
+    for row in rows:
+        model = (row["model_name"] or "").strip()
+        group = (row["grp"] or "default").strip() or "default"
+        key = (group, model)
+        if key not in target_set:
+            continue
+        item = bucket[key]
+        created = int(row["created_at"] or 0)
+        log_type = int(row["type"] or 0)
+        if log_type == LOG_TYPE_ERROR and should_ignore_error(row["content"], row["other"], keywords):
+            continue
+
+        slot_index = int((created - window["start"]) // window["slot_seconds"])
+        if slot_index < 0:
+            continue
+        if slot_index >= len(item["slot_data"]):
+            slot_index = len(item["slot_data"]) - 1
+        slot = item["slot_data"][slot_index]
+
+        slot["total_requests"] += 1
+        item["total_requests"] += 1
+        item["last_request_at"] = max(int(item["last_request_at"] or 0), created)
+
+        if log_type == LOG_TYPE_CONSUME:
+            slot["success_count"] += 1
+            item["success_count"] += 1
+            item["quota"] += int(row["quota"] or 0)
+            item["prompt_tokens"] += int(row["prompt_tokens"] or 0)
+            item["completion_tokens"] += int(row["completion_tokens"] or 0)
+            item["_use_time_total"] = item.get("_use_time_total", 0) + int(row["use_time"] or 0)
+        elif log_type == LOG_TYPE_ERROR:
+            slot["error_count"] += 1
+            item["error_count"] += 1
+
+    recent_acc: Dict[Tuple[str, str], List[sqlite3.Row]] = defaultdict(list)
+    for row in recent_rows:
+        model = (row["model_name"] or "").strip()
+        group = (row["grp"] or "default").strip() or "default"
+        key = (group, model)
+        if key not in target_set:
+            continue
+        if len(recent_acc[key]) >= 10:
+            continue
+        recent_acc[key].append(row)
+
+    out: List[Dict[str, Any]] = []
+    for key in targets:
+        item = bucket[key]
+        total = int(item["total_requests"])
+        success = int(item["success_count"])
+        error = int(item["error_count"])
+        if total > 0:
+            item["success_rate"] = rounded_percent(success / total * 100.0)
+            item["error_rate"] = rounded_percent(error / total * 100.0)
+        else:
+            item["success_rate"] = 100.0
+            item["error_rate"] = 0.0
+        if success > 0:
+            item["avg_use_time"] = rounded_percent(item.get("_use_time_total", 0) / success)
+        item["current_status"] = status_color(item["success_rate"], total, green, yellow)
+        item["status"] = legacy_status(item["current_status"])
+        item["requests"] = success
+        item["generated_at"] = now_ts()
+
+        for slot in item["slot_data"]:
+            st = int(slot["total_requests"])
+            if st > 0:
+                slot["success_rate"] = rounded_percent(slot["success_count"] / st * 100.0)
+            else:
+                slot["success_rate"] = 100.0
+            slot["status"] = status_color(slot["success_rate"], st, green, yellow)
+
+        frt_total = 0.0
+        frt_count = 0
+        speed_total = 0.0
+        speed_count = 0
+        for row in recent_acc.get(key, []):
+            frt = parse_frt(row["other"])
+            if frt > 0:
+                frt_total += frt
+                frt_count += 1
+            speed = output_speed(
+                int(row["completion_tokens"] or 0),
+                int(row["use_time"] or 0),
+                int(row["is_stream"] or 0),
+                frt,
+            )
+            if speed > 0:
+                speed_total += speed
+                speed_count += 1
+        if frt_count:
+            item["recent_avg_first_response_time"] = frt_total / frt_count
+        if speed_count:
+            item["recent_avg_output_token_speed"] = speed_total / speed_count
+
+        item.pop("_use_time_total", None)
+        if total > hide:
+            out.append(item)
+    return out
+
+
+def get_cached_statuses() -> List[Dict[str, Any]]:
+    conn = connect_ro()
+    try:
+        options = option_map(conn)
+    finally:
+        conn.close()
+
+    green, yellow = thresholds(options)
+    key = "|".join(
+        [
+            window_key_from_minutes(window_minutes(options)),
+            str(slot_minutes(options)),
+            str(green),
+            str(yellow),
+            str(hide_threshold(options)),
+            options.get("UserUsableGroups", ""),
+            options.get("group_ratio_setting.group_display", ""),
+        ]
+    )
+    ttl = refresh_seconds(options)
+    now = time.time()
+    with CACHE_LOCK:
+        if CACHE["key"] == key and CACHE["expires_at"] > now:
+            return list(CACHE["data"])
+
+    data = build_statuses()
+    with CACHE_LOCK:
+        CACHE["key"] = key
+        CACHE["expires_at"] = now + ttl
+        CACHE["data"] = list(data)
+    return data
+
+
+def build_config() -> Dict[str, Any]:
+    conn = connect_ro()
+    try:
+        options = option_map(conn)
+    finally:
+        conn.close()
+
+    if not opt_bool(options, "enhancement_setting.public_embed_enabled", True):
+        raise PermissionError("public embed disabled")
+
+    green, yellow = thresholds(options)
+    refresh = refresh_seconds(options)
+    win_mins = window_minutes(options)
+    current_window = window_key_from_minutes(win_mins)
+    return {
+        "site_title": options.get("enhancement_setting.model_status_site_title", "") or "Model Status",
+        "theme": options.get("enhancement_setting.model_status_theme", "") or "light",
+        "refresh_interval": refresh,
+        "refresh_interval_minutes": max(1, refresh // 60),
+        "slot_minutes": slot_minutes(options),
+        "green_threshold": green,
+        "yellow_threshold": yellow,
+        "sort_mode": options.get("enhancement_setting.model_status_sort_mode", "") or "name",
+        "selected_models": opt_json(options, "enhancement_setting.selected_models", []),
+        "time_window_minutes": win_mins,
+        "time_windows": [
+            {"label": "今日", "value": "today", "minutes": 0},
+            {"label": "24h", "value": "24h", "minutes": 24 * 60},
+            {"label": "7天", "value": "7d", "minutes": 7 * 24 * 60},
+            {"label": "30天", "value": "30d", "minutes": 30 * 24 * 60},
+        ],
+        "default_window": "24h",
+        "current_window": current_window,
+        "public_embed_enabled": True,
+        "public_url_path": "/model-status",
+        "server_address": options.get("ServerAddress", ""),
+        "model_status_request_count_hide_threshold": hide_threshold(options),
+        "public": True,
+        "injected": True,
+        "inject_source": "newapi-inject",
+    }
+
+
+def json_response(handler: BaseHTTPRequestHandler, code: int, payload: Dict[str, Any]) -> None:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    handler.send_response(code)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "newapi-model-status/1.0"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        # Keep container logs concise.
+        sys_stderr = os.environ.get("INJECT_DEBUG")
+        if sys_stderr:
+            super().log_message(fmt, *args)
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.end_headers()
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+
+        try:
+            if path in {
+                "/api/enhancements/model-status/embed/config",
+                "/enhancements/model-status/embed/config",
+                "/config",
+            }:
+                data = build_config()
+                return json_response(self, 200, {"success": True, "message": "", "data": data})
+
+            if path in {
+                "/api/enhancements/model-status/embed/status/all",
+                "/enhancements/model-status/embed/status/all",
+                "/status/all",
+            }:
+                data = get_cached_statuses()
+                return json_response(self, 200, {"success": True, "message": "", "data": data})
+
+            if path in {"/healthz", "/health"}:
+                return json_response(self, 200, {"success": True, "message": "ok", "data": {"db": DB_PATH}})
+
+            return json_response(self, 404, {"success": False, "message": f"Invalid URL (GET {self.path})"})
+        except PermissionError as exc:
+            return json_response(self, 200, {"success": False, "message": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            return json_response(self, 200, {"success": False, "message": str(exc)})
+
+
+def main() -> None:
+    if not os.path.exists(DB_PATH):
+        raise SystemExit(f"db not found: {DB_PATH}")
+    server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    syncer = PricingSync()
+    try:
+        syncer.start()
+    except Exception as exc:
+        logging.getLogger("pricing-sync").error("scheduler unavailable: %s", type(exc).__name__)
+    print(f"model-status inject listening on {LISTEN_HOST}:{LISTEN_PORT}, db={DB_PATH}", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        syncer.stop.set()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

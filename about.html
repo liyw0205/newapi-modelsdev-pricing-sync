@@ -1,0 +1,738 @@
+<!-- newapi-inject:model-status -->
+<!--
+  NewAPI 关于页 Model Status 嵌入页
+  用法:
+  1) 系统设置 -> 其他设置 -> 关于
+  2) 粘贴本文件全部内容，或只粘贴 <style> + 下方 body 内容
+  3) 若你的 Futu/增强版 model-status 不在当前同源，修改 CONFIG.apiBase
+  4) 需在增强版里开启 public_embed_enabled
+-->
+<style>
+  :root {
+    --ms-bg: #f6f8fb;
+    --ms-card: #ffffff;
+    --ms-border: #e6ebf2;
+    --ms-text: #1f2937;
+    --ms-muted: #6b7280;
+    --ms-soft: #f3f4f6;
+    --ms-green: #16a34a;
+    --ms-green-bg: #ecfdf3;
+    --ms-yellow: #d97706;
+    --ms-yellow-bg: #fffbeb;
+    --ms-red: #dc2626;
+    --ms-red-bg: #fef2f2;
+    --ms-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  }
+
+  .ms-root {
+    box-sizing: border-box;
+    color: var(--ms-text);
+    background: var(--ms-bg);
+    border-radius: 12px;
+    padding: 16px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    line-height: 1.5;
+  }
+
+  .ms-root *,
+  .ms-root *::before,
+  .ms-root *::after {
+    box-sizing: border-box;
+  }
+
+  .ms-header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: flex-start;
+    justify-content: space-between;
+    margin-bottom: 16px;
+  }
+
+  .ms-title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 700;
+  }
+
+  .ms-subtitle {
+    margin-top: 4px;
+    color: var(--ms-muted);
+    font-size: 13px;
+  }
+
+  .ms-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .ms-input,
+  .ms-select,
+  .ms-btn {
+    height: 36px;
+    border: 1px solid var(--ms-border);
+    border-radius: 8px;
+    background: #fff;
+    color: var(--ms-text);
+    font-size: 13px;
+    outline: none;
+  }
+
+  .ms-input {
+    min-width: 220px;
+    padding: 0 12px;
+  }
+
+  .ms-select {
+    min-width: 140px;
+    padding: 0 10px;
+  }
+
+  .ms-btn {
+    padding: 0 14px;
+    cursor: pointer;
+  }
+
+  .ms-btn:hover {
+    background: var(--ms-soft);
+  }
+
+  .ms-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .ms-stats {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+
+  .ms-stat,
+  .ms-card,
+  .ms-empty,
+  .ms-error {
+    background: var(--ms-card);
+    border: 1px solid var(--ms-border);
+    border-radius: 10px;
+    box-shadow: var(--ms-shadow);
+  }
+
+  .ms-stat {
+    padding: 14px 16px;
+  }
+
+  .ms-stat-label {
+    color: var(--ms-muted);
+    font-size: 12px;
+  }
+
+  .ms-stat-value {
+    margin-top: 8px;
+    font-size: 22px;
+    font-weight: 700;
+  }
+
+  .ms-stat-hint {
+    margin-top: 4px;
+    color: var(--ms-muted);
+    font-size: 12px;
+  }
+
+  .ms-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .ms-card {
+    padding: 16px;
+  }
+
+  .ms-card-top {
+    display: flex;
+    gap: 12px;
+    justify-content: space-between;
+    align-items: flex-start;
+  }
+
+  .ms-model-name {
+    font-size: 16px;
+    font-weight: 700;
+    word-break: break-all;
+  }
+
+  .ms-meta {
+    margin-top: 8px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 12px;
+    color: var(--ms-muted);
+    font-size: 12px;
+  }
+
+  .ms-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .ms-tag.green {
+    color: var(--ms-green);
+    background: var(--ms-green-bg);
+  }
+
+  .ms-tag.yellow {
+    color: var(--ms-yellow);
+    background: var(--ms-yellow-bg);
+  }
+
+  .ms-tag.red {
+    color: var(--ms-red);
+    background: var(--ms-red-bg);
+  }
+
+  .ms-metrics {
+    margin-top: 14px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .ms-metric-label {
+    color: var(--ms-muted);
+    font-size: 12px;
+  }
+
+  .ms-metric-value {
+    margin-top: 4px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .ms-timeline {
+    margin-top: 14px;
+  }
+
+  .ms-slots {
+    display: flex;
+    gap: 3px;
+    height: 22px;
+    overflow: hidden;
+  }
+
+  .ms-slot {
+    flex: 1 1 0;
+    min-width: 3px;
+    border-radius: 1px;
+  }
+
+  .ms-slot.empty {
+    background: #fff;
+    border: 1px solid var(--ms-border);
+  }
+
+  .ms-slot.green {
+    background: var(--ms-green);
+  }
+
+  .ms-slot.yellow {
+    background: var(--ms-yellow);
+  }
+
+  .ms-slot.red {
+    background: var(--ms-red);
+  }
+
+  .ms-slot-labels {
+    margin-top: 6px;
+    display: flex;
+    justify-content: space-between;
+    color: var(--ms-muted);
+    font-size: 10px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .ms-latency {
+    margin-top: 14px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    justify-content: space-between;
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .ms-empty,
+  .ms-error {
+    padding: 28px 16px;
+    text-align: center;
+    color: var(--ms-muted);
+  }
+
+  .ms-error {
+    color: var(--ms-red);
+    background: var(--ms-red-bg);
+    border-color: #fecaca;
+  }
+
+  .ms-loading {
+    opacity: 0.65;
+    pointer-events: none;
+  }
+
+  @media (max-width: 960px) {
+    .ms-stats,
+    .ms-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .ms-meta {
+      grid-template-columns: 1fr;
+    }
+
+    .ms-input {
+      min-width: 160px;
+      width: 100%;
+    }
+  }
+</style>
+
+<div class="ms-root" id="ms-root">
+  <div class="ms-header">
+    <div>
+      <h2 class="ms-title" id="ms-title">全站模型状态</h2>
+      <div class="ms-subtitle" id="ms-updated">最后更新: -</div>
+    </div>
+    <div class="ms-controls">
+      <input class="ms-input" id="ms-search" type="search" placeholder="搜索模型名称" />
+      <select class="ms-select" id="ms-group"></select>
+      <select class="ms-select" id="ms-sort">
+        <option value="requests_desc">请求次数降序</option>
+        <option value="success_rate_asc">成功率升序</option>
+        <option value="name">名称</option>
+      </select>
+      <button class="ms-btn" id="ms-refresh" type="button">刷新</button>
+    </div>
+  </div>
+
+  <div class="ms-stats" id="ms-stats">
+    <div class="ms-stat">
+      <div class="ms-stat-label">模型数量</div>
+      <div class="ms-stat-value" id="ms-stat-models">0</div>
+    </div>
+    <div class="ms-stat">
+      <div class="ms-stat-label">总请求</div>
+      <div class="ms-stat-value" id="ms-stat-requests">0</div>
+    </div>
+    <div class="ms-stat">
+      <div class="ms-stat-label">平均成功率</div>
+      <div class="ms-stat-value" id="ms-stat-rate">100.0%</div>
+    </div>
+    <div class="ms-stat">
+      <div class="ms-stat-label">异常模型</div>
+      <div class="ms-stat-value" id="ms-stat-bad">0</div>
+      <div class="ms-stat-hint" id="ms-stat-good">正常 0</div>
+    </div>
+  </div>
+
+  <div id="ms-message" class="ms-empty" style="display:none;"></div>
+  <div class="ms-grid" id="ms-grid"></div>
+</div>
+
+<script>
+(function () {
+  // 同源官方前端 + Futu/增强版后端时保持空字符串即可。
+  // 如果 model-status 接口在另一个域名，填完整 origin，例如:
+  // apiBase: "https://your-futu-newapi.example.com"
+  var CONFIG = {
+    apiBase: "",
+    configPath: "/api/enhancements/model-status/embed/config",
+    statusPath: "/api/enhancements/model-status/embed/status/all",
+    autoRefresh: true
+  };
+
+  var state = {
+    config: null,
+    statuses: [],
+    available: true,
+    loading: false,
+    lastUpdated: null,
+    timer: null
+  };
+
+  var els = {
+    root: document.getElementById("ms-root"),
+    title: document.getElementById("ms-title"),
+    updated: document.getElementById("ms-updated"),
+    search: document.getElementById("ms-search"),
+    group: document.getElementById("ms-group"),
+    sort: document.getElementById("ms-sort"),
+    refresh: document.getElementById("ms-refresh"),
+    message: document.getElementById("ms-message"),
+    grid: document.getElementById("ms-grid"),
+    statModels: document.getElementById("ms-stat-models"),
+    statRequests: document.getElementById("ms-stat-requests"),
+    statRate: document.getElementById("ms-stat-rate"),
+    statBad: document.getElementById("ms-stat-bad"),
+    statGood: document.getElementById("ms-stat-good")
+  };
+
+  function apiUrl(path) {
+    var base = String(CONFIG.apiBase || "").replace(/\/+$/, "");
+    return base + path;
+  }
+
+  function formatNumber(value) {
+    var number = Number(value || 0);
+    if (!Number.isFinite(number)) return "0";
+    return new Intl.NumberFormat().format(number);
+  }
+
+  function formatStatusPercent(value) {
+    var number = Number(value);
+    if (!Number.isFinite(number)) return "100.0%";
+    return number.toFixed(1) + "%";
+  }
+
+  function formatRecentFirstResponseTime(value) {
+    var number = Number(value);
+    if (!Number.isFinite(number) || number <= 0) return "-";
+    return (number / 1000).toFixed(1) + " s";
+  }
+
+  function formatRecentOutputTokenSpeed(value) {
+    var number = Number(value);
+    if (!Number.isFinite(number) || number <= 0) return "-";
+    if (number >= 10) return Math.round(number) + "t/s";
+    if (number >= 1) return number.toFixed(1).replace(/\.0$/, "") + "t/s";
+    return number.toFixed(2).replace(/0+$/, "").replace(/\.$/, "") + "t/s";
+  }
+
+  function formatDateTime(value) {
+    if (!value) return "-";
+    var date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) return "-";
+    var pad = function (n) { return String(n).padStart(2, "0"); };
+    return (
+      date.getFullYear() + "-" +
+      pad(date.getMonth() + 1) + "-" +
+      pad(date.getDate()) + " " +
+      pad(date.getHours()) + ":" +
+      pad(date.getMinutes()) + ":" +
+      pad(date.getSeconds())
+    );
+  }
+
+  function formatUnixRange(start, end) {
+    function part(ts) {
+      var date = new Date(Number(ts) * 1000);
+      if (Number.isNaN(date.getTime())) return "-";
+      var pad = function (n) { return String(n).padStart(2, "0"); };
+      return pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " +
+        pad(date.getHours()) + ":" + pad(date.getMinutes());
+    }
+    return part(start) + " - " + part(end);
+  }
+
+  function statusMeta(status) {
+    var key = status || "green";
+    if (key === "yellow") return { key: "yellow", label: "警告" };
+    if (key === "red") return { key: "red", label: "异常" };
+    return { key: "green", label: "正常" };
+  }
+
+  function unwrap(payload) {
+    if (!payload || payload.success !== true) {
+      throw new Error((payload && payload.message) || "请求失败");
+    }
+    return payload.data;
+  }
+
+  function fetchJson(path) {
+    return fetch(apiUrl(path), {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" }
+    }).then(function (res) {
+      return res.json().then(function (body) {
+        if (!res.ok) {
+          throw new Error((body && body.message) || ("HTTP " + res.status));
+        }
+        return unwrap(body);
+      });
+    });
+  }
+
+  function getRefreshMs(config) {
+    var minutes = Number(config && config.refresh_interval_minutes);
+    if (Number.isFinite(minutes) && minutes > 0) {
+      return Math.min(1440, Math.max(30, Math.round(minutes))) * 60 * 1000;
+    }
+    var seconds = Number((config && config.refresh_interval) || 1800);
+    if (!Number.isFinite(seconds) || seconds <= 0) seconds = 1800;
+    return Math.min(86400, Math.max(1800, Math.round(seconds))) * 1000;
+  }
+
+  function overview(items) {
+    var totalModels = items.length;
+    var totalRequests = 0;
+    var successCount = 0;
+    var counts = { green: 0, yellow: 0, red: 0 };
+    items.forEach(function (item) {
+      totalRequests += Number(item.total_requests || 0);
+      successCount += Number(item.success_count || 0);
+      var key = item.current_status || "green";
+      counts[key] = (counts[key] || 0) + 1;
+    });
+    return {
+      totalModels: totalModels,
+      totalRequests: totalRequests,
+      successRate: totalRequests > 0 ? (successCount / totalRequests) * 100 : 100,
+      statusCounts: counts
+    };
+  }
+
+  function visibleStatuses() {
+    var keyword = String(els.search.value || "").trim().toLowerCase();
+    var groupFilter = els.group.value || "";
+    var sortMode = els.sort.value || "requests_desc";
+    var items = state.statuses.filter(function (item) {
+      var groupName = item.group_name || item.group || "default";
+      if (groupFilter && groupName !== groupFilter) return false;
+      if (!keyword) return true;
+      return [item.display_name, item.model_name]
+        .filter(Boolean)
+        .some(function (value) {
+          return String(value).toLowerCase().indexOf(keyword) >= 0;
+        });
+    });
+
+    items.sort(function (a, b) {
+      if (sortMode === "success_rate_asc") {
+        var rateDiff = Number(a.success_rate || 0) - Number(b.success_rate || 0);
+        if (rateDiff !== 0) return rateDiff;
+        return Number(b.total_requests || 0) - Number(a.total_requests || 0);
+      }
+      if (sortMode === "name") {
+        return String(a.display_name || a.model_name || "").localeCompare(
+          String(b.display_name || b.model_name || "")
+        );
+      }
+      var requestDiff = Number(b.total_requests || 0) - Number(a.total_requests || 0);
+      if (requestDiff !== 0) return requestDiff;
+      return String(a.model_name || "").localeCompare(String(b.model_name || ""));
+    });
+    return items;
+  }
+
+  function fillGroups(items) {
+    var current = els.group.value || "";
+    var groups = {};
+    items.forEach(function (item) {
+      var name = item.group_name || item.group || "default";
+      groups[name] = true;
+    });
+    var names = Object.keys(groups).sort();
+    var html = '<option value="">全部分组</option>';
+    names.forEach(function (name) {
+      html += '<option value="' + escapeHtml(name) + '">' + escapeHtml(name) + "</option>";
+    });
+    els.group.innerHTML = html;
+    if (current && groups[current]) els.group.value = current;
+  }
+
+  function escapeHtml(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function renderTimeline(status) {
+    var slots = Array.isArray(status.slot_data) ? status.slot_data : [];
+    if (!slots.length) {
+      return (
+        '<div class="ms-timeline">' +
+          '<div class="ms-slots"><div class="ms-slot empty" style="flex:1"></div></div>' +
+          '<div class="ms-slot-labels"><span>过去</span><span>现在</span></div>' +
+        "</div>"
+      );
+    }
+    var bars = slots.map(function (slot) {
+      var total = Number(slot.total_requests || 0);
+      var meta = statusMeta(slot.status);
+      var cls = total <= 0 ? "empty" : meta.key;
+      var text = total <= 0 ? "无请求" : formatStatusPercent(slot.success_rate);
+      var title = formatUnixRange(slot.start_time, slot.end_time) +
+        " · " + text + " · " + formatNumber(total);
+      return '<div class="ms-slot ' + cls + '" title="' + escapeHtml(title) + '"></div>';
+    }).join("");
+    return (
+      '<div class="ms-timeline">' +
+        '<div class="ms-slots">' + bars + "</div>" +
+        '<div class="ms-slot-labels"><span>过去</span><span>现在</span></div>' +
+      "</div>"
+    );
+  }
+
+  function renderCard(status) {
+    var meta = statusMeta(status.current_status);
+    var groupName = status.group_name || status.group || "default";
+    var modelName = status.model_name || "-";
+    var displayName = status.display_name || modelName;
+    return (
+      '<div class="ms-card">' +
+        '<div class="ms-card-top">' +
+          "<div>" +
+            '<div class="ms-model-name">' + escapeHtml(displayName) + "</div>" +
+            '<div class="ms-meta">' +
+              "<div>分组：" + escapeHtml(groupName) + "</div>" +
+              "<div>模型：" + escapeHtml(modelName) + "</div>" +
+            "</div>" +
+            '<div class="ms-meta" style="margin-top:4px;grid-template-columns:1fr">' +
+              "<div>" + formatNumber(status.total_requests || 0) + " 总请求</div>" +
+            "</div>" +
+          "</div>" +
+          '<span class="ms-tag ' + meta.key + '">' + escapeHtml(meta.label) + "</span>" +
+        "</div>" +
+        '<div class="ms-metrics">' +
+          '<div><div class="ms-metric-label">成功率</div><div class="ms-metric-value">' +
+            formatStatusPercent(status.success_rate) +
+          "</div></div>" +
+          '<div><div class="ms-metric-label">成功</div><div class="ms-metric-value">' +
+            formatNumber(status.success_count || 0) +
+          "</div></div>" +
+          '<div><div class="ms-metric-label">错误</div><div class="ms-metric-value">' +
+            formatNumber(status.error_count || 0) +
+          "</div></div>" +
+        "</div>" +
+        renderTimeline(status) +
+        '<div class="ms-latency">' +
+          "<div>近期平均首字延迟：" + formatRecentFirstResponseTime(status.recent_avg_first_response_time) + "</div>" +
+          "<div>近期平均输出速度：" + formatRecentOutputTokenSpeed(status.recent_avg_output_token_speed) + "</div>" +
+        "</div>" +
+      "</div>"
+    );
+  }
+
+  function showMessage(text, isError) {
+    els.message.style.display = "block";
+    els.message.className = isError ? "ms-error" : "ms-empty";
+    els.message.textContent = text;
+    els.grid.innerHTML = "";
+  }
+
+  function hideMessage() {
+    els.message.style.display = "none";
+    els.message.textContent = "";
+  }
+
+  function render() {
+    var title = (state.config && state.config.site_title) || "全站模型状态";
+    els.title.textContent = title;
+    els.updated.textContent = "最后更新: " + formatDateTime(state.lastUpdated);
+
+    if (!state.available) {
+      showMessage("模型状态暂未公开，请管理员开启 public_embed_enabled。", true);
+      els.statModels.textContent = "0";
+      els.statRequests.textContent = "0";
+      els.statRate.textContent = "100.0%";
+      els.statBad.textContent = "0";
+      els.statGood.textContent = "正常 0";
+      return;
+    }
+
+    fillGroups(state.statuses);
+    var items = visibleStatuses();
+    var stats = overview(items);
+    els.statModels.textContent = formatNumber(stats.totalModels);
+    els.statRequests.textContent = formatNumber(stats.totalRequests);
+    els.statRate.textContent = formatStatusPercent(stats.successRate);
+    els.statBad.textContent = formatNumber((stats.statusCounts.yellow || 0) + (stats.statusCounts.red || 0));
+    els.statGood.textContent = "正常 " + formatNumber(stats.statusCounts.green || 0);
+
+    if (!items.length) {
+      showMessage(state.loading ? "加载中..." : "暂无模型状态数据");
+      return;
+    }
+
+    hideMessage();
+    els.grid.innerHTML = items.map(renderCard).join("");
+  }
+
+  function clearTimer() {
+    if (state.timer) {
+      clearInterval(state.timer);
+      state.timer = null;
+    }
+  }
+
+  function scheduleRefresh() {
+    clearTimer();
+    if (!CONFIG.autoRefresh) return;
+    var ms = getRefreshMs(state.config);
+    state.timer = setInterval(loadData, ms);
+  }
+
+  function setLoading(loading) {
+    state.loading = loading;
+    els.root.classList.toggle("ms-loading", !!loading);
+    els.refresh.disabled = !!loading;
+  }
+
+  function loadData() {
+    if (state.loading) return Promise.resolve();
+    setLoading(true);
+    return Promise.all([
+      fetchJson(CONFIG.configPath),
+      fetchJson(CONFIG.statusPath)
+    ]).then(function (result) {
+      state.config = result[0] || {};
+      state.statuses = Array.isArray(result[1]) ? result[1] : [];
+      state.available = true;
+      state.lastUpdated = new Date();
+      if (state.config.sort_mode && !els.sort.dataset.userChanged) {
+        var mode = state.config.sort_mode;
+        if (mode === "name" || mode === "requests_desc" || mode === "success_rate_asc") {
+          els.sort.value = mode;
+        }
+      }
+      render();
+    }).catch(function (err) {
+      state.available = false;
+      state.config = null;
+      state.statuses = [];
+      state.lastUpdated = null;
+      clearTimer();
+      render();
+      console.warn("[model-status-about]", err && err.message ? err.message : err);
+    }).then(function () {
+      setLoading(false);
+      scheduleRefresh();
+    });
+  }
+
+  els.search.addEventListener("input", render);
+  els.group.addEventListener("change", render);
+  els.sort.addEventListener("change", function () {
+    els.sort.dataset.userChanged = "1";
+    render();
+  });
+  els.refresh.addEventListener("click", loadData);
+
+  loadData();
+})();
+</script>
