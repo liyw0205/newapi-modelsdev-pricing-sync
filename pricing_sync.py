@@ -141,6 +141,10 @@ def model_name_variants(name):
     return variants
 
 
+def is_free_model(name):
+    return name.strip().lower().endswith("-free")
+
+
 def mapping_target(name, mapping):
     current, visited = name, {name}
     while mapping.get(current):
@@ -157,12 +161,14 @@ def mapping_target(name, mapping):
 def channel_routes(conn):
     routes = {}
     rows = conn.execute(
-        "SELECT abilities.model, channels.id, channels.status, MAX(abilities.enabled), channels.model_mapping "
+        "SELECT abilities.model, channels.id, channels.status, MAX(abilities.enabled), "
+        "COALESCE(channels.priority, 0), channels.model_mapping "
         "FROM abilities JOIN channels ON channels.id = abilities.channel_id "
         "WHERE abilities.model IS NOT NULL AND abilities.model <> '' "
-        "GROUP BY abilities.model, channels.id ORDER BY channels.id")
-    for name, channel_id, status, enabled, raw in rows:
-        route = {"channel_id": channel_id, "active": status == 1 and enabled == 1, "target": name}
+        "GROUP BY abilities.model, channels.id ORDER BY COALESCE(channels.priority, 0) DESC, channels.id")
+    for name, channel_id, status, enabled, priority, raw in rows:
+        route = {"channel_id": channel_id, "priority": priority,
+                 "active": status == 1 and enabled == 1, "target": name}
         try:
             mapping = json.loads(raw) if raw else {}
             if mapping is None:
@@ -262,32 +268,42 @@ def make_plan(entries, catalog, config, routes=None, references=None):
                 raise SyncError("excluded by configuration")
             check_ratio_billing(entry)
             old = entry.get("configured") or {}
-            if name in aliases:
+            selected_channel_id = None
+            if is_free_model(name):
+                resolution = {"source": "rule/-free", "matched_name": name,
+                              "prices": {"ModelRatio": 0, "CompletionRatio": 0,
+                                         "CacheRatio": 0, "CreateCacheRatio": 0}}
+            elif name in aliases:
                 if aliases[name] not in qualified:
                     raise SyncError("explicit alias target not found")
                 candidate = qualified[aliases[name]]
-                resolutions = [{"source": aliases[name], "matched_name": candidate[1],
-                                "prices": token_prices(candidate[2])}]
+                resolution = {"source": aliases[name], "matched_name": candidate[1],
+                              "prices": token_prices(candidate[2])}
             else:
-                resolutions = []
-                for route in routes.get(name, [{"target": name}]):
+                resolution = None
+                candidates = sorted(routes.get(name) or [{"target": name}],
+                                    key=lambda route: (-(route.get("priority") or 0), route.get("channel_id", 0)))
+                for route in candidates:
                     detail = {key: value for key, value in route.items() if key != "active"}
                     try:
                         if route.get("error"):
                             raise SyncError(route["error"])
-                        resolution = target_price(route["target"], name, index, qualified, references)
-                        resolutions.append(resolution)
-                        detail.update({key: value for key, value in resolution.items() if key != "reference"})
+                        if is_free_model(route["target"]):
+                            raise SyncError("free redirect target excluded for non-free model")
+                        candidate = target_price(route["target"], name, index, qualified, references)
+                        detail.update({key: value for key, value in candidate.items() if key != "reference"})
+                        detail["selected"] = resolution is None
+                        if resolution is None:
+                            resolution = candidate
+                            selected_channel_id = route.get("channel_id")
                     except SyncError as exc:
                         detail["error"] = str(exc)
                     details.append(detail)
-                if any(detail.get("error") for detail in details):
+                if resolution is None:
                     if len(details) == 1:
                         raise SyncError(details[0]["error"])
-                    raise SyncError("channel targets have different, unavailable or unsupported prices; global alias left unchanged")
-            prices = resolutions[0]["prices"]
-            if any(not same_prices(prices, resolution["prices"]) for resolution in resolutions[1:]):
-                raise SyncError("channel redirect targets have different prices; global alias price left unchanged")
+                    raise SyncError("no channel target has a reliable non-free token price; model left unchanged")
+            prices = resolution["prices"]
             draft = copy.deepcopy(old)
             draft.update(prices)
             changed = any(key not in old or not isinstance(old[key], (int, float))
@@ -298,9 +314,12 @@ def make_plan(entries, catalog, config, routes=None, references=None):
                 if not isinstance(version, str) or not version:
                     raise SyncError("missing pricing version")
                 changes.append({"model_name": name, "expected_version": version, "pricing": draft})
-                dependencies[name] = [resolution["reference"] for resolution in resolutions if resolution.get("reference")]
-            matched.append({"model": name, "source": resolutions[0]["source"],
-                            "prices": prices, "changed": changed, "targets": details})
+                dependencies[name] = [resolution["reference"]] if resolution.get("reference") else []
+            match = {"model": name, "source": resolution["source"],
+                     "prices": prices, "changed": changed, "targets": details}
+            if selected_channel_id is not None:
+                match["selected_channel_id"] = selected_channel_id
+            matched.append(match)
         except SyncError as exc:
             skipped.append({"model": name, "reason": str(exc), "targets": details})
     # No-op version checks keep copied target prices consistent with the same atomic write.
