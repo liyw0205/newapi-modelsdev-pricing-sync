@@ -9,10 +9,12 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from urllib.parse import parse_qs, urlparse
 
 from configure_pricing_sync import configure
 from pricing_sync import (PricingSync, SHANGHAI, SyncError, json_read, json_write,
-                          make_plan, next_slot, schedule_slot, token_prices)
+                          channel_routes, make_plan, mapping_target, model_name_variants,
+                          next_slot, schedule_slot, token_prices)
 from model_status_server import refresh_seconds
 
 
@@ -22,8 +24,8 @@ def catalog(cost=None, output=None):
             "modalities": {"output": output or ["text"]}}}}}
 
 
-def entry(configured=None):
-    return {"model_name": "test-model", "version": "test-version", "configured": configured or {}, "effective": {}}
+def entry(configured=None, name="test-model"):
+    return {"model_name": name, "version": "test-version", "configured": configured or {}, "effective": {}}
 
 
 class PlanTests(unittest.TestCase):
@@ -82,6 +84,97 @@ class PlanTests(unittest.TestCase):
         current["model_name"] = "test-model-free"
         self.assertFalse(make_plan([current], catalog(), {})["changes"])
 
+    def test_leading_tags_and_namespaces(self):
+        for name in ["[ais][\U0001f95a]test-model", "provider/test-model", "org/provider/[tag]test-model",
+                     "[tag]provider/[other]test-model"]:
+            with self.subTest(name=name):
+                result = make_plan([entry(name=name)], catalog(), {})
+                self.assertEqual(result["changes"][0]["model_name"], name)
+                self.assertEqual(result["matched"][0]["source"], "openai/test-model")
+        self.assertEqual(model_name_variants("provider/test-model-free")[-1], "test-model-free")
+        self.assertEqual(model_name_variants("test[tag]-model"), ["test[tag]-model"])
+
+    def test_exact_model_id_wins_over_stripped_namespace(self):
+        source = catalog()
+        model = copy.deepcopy(source["openai"]["models"]["test-model"])
+        model.update({"id": "provider/test-model", "cost": {"input": 6, "output": 12}})
+        source["openai"]["models"]["provider/test-model"] = model
+        result = make_plan([entry(name="provider/test-model")], source, {})
+        self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 3)
+
+    def test_redirect_uses_actual_model_not_alias_catalog_price(self):
+        current = entry(name="auto")
+        source = catalog()
+        source["openai"]["models"]["auto"] = {"id": "auto", "cost": {"input": 50, "output": 100}}
+        result = make_plan([current], source, {}, {"auto": [{"channel_id": 1, "target": "[tag]test-model"}]})
+        self.assertEqual(result["changes"][0]["model_name"], "auto")
+        self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 1)
+
+    def test_redirect_can_inherit_explicit_newapi_prices_and_guard_version(self):
+        alias = entry(name="auto")
+        target = entry({"ModelRatio": 0.02, "CompletionRatio": 4, "CacheRatio": 0.135}, "custom-real-model")
+        result = make_plan([alias], catalog(), {}, {"auto": [{"channel_id": 1, "target": "custom-real-model"}]},
+                           {"custom-real-model": target})
+        self.assertEqual(result["changes"][0]["pricing"], target["configured"])
+        self.assertEqual(result["matched"][0]["source"], "newapi/custom-real-model")
+        self.assertEqual(result["checks"][0]["expected_version"], target["version"])
+
+    def test_prefix_can_inherit_existing_canonical_price(self):
+        alias = entry(name="provider/[tag]custom-real-model")
+        target = entry({"ModelRatio": 0.03, "CompletionRatio": 3}, "custom-real-model")
+        result = make_plan([alias], catalog(), {}, references={"custom-real-model": target})
+        self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 0.03)
+
+    def test_alias_is_deferred_if_copied_target_is_repriced_in_same_batch(self):
+        alias = entry(name="auto")
+        target = entry({"ModelRatio": 0.02, "CompletionRatio": 4}, "custom-real-model")
+        routes = {"auto": [{"target": "custom-real-model"}], "custom-real-model": [{"target": "test-model"}]}
+        result = make_plan([alias, target], catalog(), {}, routes)
+        self.assertEqual([change["model_name"] for change in result["changes"]], ["custom-real-model"])
+        self.assertEqual(result["skipped"][0]["model"], "auto")
+        self.assertFalse(result["checks"])
+
+    def test_redirect_never_copies_generic_self_use_default(self):
+        alias = entry(name="auto")
+        target = entry(name="custom-real-model")
+        target["effective"] = {"ModelRatio": 37.5, "CompletionRatio": 1}
+        result = make_plan([alias], catalog(), {}, {"auto": [{"target": "custom-real-model"}]},
+                           {"custom-real-model": target})
+        self.assertFalse(result["changes"])
+
+    def test_redirect_targets_with_identical_prices_are_accepted(self):
+        current = entry(name="auto")
+        routes = {"auto": [{"channel_id": 1, "target": "test-model"},
+                            {"channel_id": 2, "target": "[tag]test-model"}]}
+        result = make_plan([current], catalog(), {}, routes)
+        self.assertEqual(len(result["changes"]), 1)
+        self.assertEqual(len(result["matched"][0]["targets"]), 2)
+
+    def test_different_or_unresolved_redirect_targets_are_skipped(self):
+        current = entry(name="auto")
+        source = catalog()
+        source["openai"]["models"]["expensive"] = {"id": "expensive", "cost": {"input": 5, "output": 10}}
+        for second in ["expensive", "unknown", "auto"]:
+            with self.subTest(second=second):
+                result = make_plan([current], source, {}, {"auto": [{"target": "test-model"}, {"target": second}]})
+                self.assertFalse(result["changes"])
+                self.assertEqual(len(result["skipped"][0]["targets"]), 2)
+
+    def test_explicit_override_can_resolve_cross_channel_conflicts(self):
+        result = make_plan([entry(name="auto")], catalog(), {"aliases": {"auto": "openai/test-model"}},
+                           {"auto": [{"target": "unknown"}]})
+        self.assertEqual(len(result["changes"]), 1)
+
+    def test_redirect_target_custom_billing_and_tiered_source_stay_untouched(self):
+        for name in ["test-model", "[tag]test-model"]:
+            result = make_plan([entry(name="auto")], catalog(), {}, {"auto": [{"target": name}]},
+                               {"test-model": entry({"ModelPrice": 0}, "test-model")})
+            self.assertFalse(result["changes"])
+        tiered = catalog({"input": 2, "output": 10, "tiers": [{"input": 4}]})
+        result = make_plan([entry(name="auto")], tiered, {}, {"auto": [{"target": "test-model"}]},
+                           {"test-model": entry({"ModelRatio": 1, "CompletionRatio": 5})})
+        self.assertFalse(result["changes"])
+
     def test_excluded_and_invalid_version(self):
         self.assertFalse(make_plan([entry()], catalog(), {"exclude_models": ["test-model"]})["changes"])
         current = entry()
@@ -108,13 +201,17 @@ class IntegrationTests(unittest.TestCase):
         self.config = root / "config.json"
         self.db = root / "one-api.db"
         with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute("CREATE TABLE abilities (model TEXT)")
-            conn.execute("INSERT INTO abilities VALUES ('test-model')")
+            conn.execute("CREATE TABLE abilities (model TEXT, channel_id INTEGER, enabled INTEGER)")
+            conn.execute("CREATE TABLE channels (id INTEGER, status INTEGER, model_mapping TEXT)")
+            conn.execute("INSERT INTO abilities VALUES ('test-model', 1, 1)")
+            conn.execute("INSERT INTO channels VALUES (1, 1, '{}')")
         self.saved = entry({"AudioRatio": 3})
+        self.entries = {"test-model": self.saved}
         self.patches = 0
         self.conflict = False
         self.bad_snapshot = False
         self.source_failure = False
+        self.mutate_reference = False
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -129,7 +226,9 @@ class IntegrationTests(unittest.TestCase):
                     if self.headers.get("Authorization") != "Bearer test-token":
                         self.send_error(401)
                         return
-                    payload = {"success": True, "data": {"entries": [] if owner.bad_snapshot else [owner.saved]}}
+                    names = parse_qs(urlparse(self.path).query).get("model", [])
+                    rows = [owner.entries.get(name, entry(name=name)) for name in names]
+                    payload = {"success": True, "data": {"entries": [] if owner.bad_snapshot else rows}}
                     status = 200
                 self.send_response(status)
                 self.end_headers()
@@ -138,12 +237,16 @@ class IntegrationTests(unittest.TestCase):
             def do_PATCH(self):
                 owner.patches += 1
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                change = payload["changes"][0]
-                if owner.conflict or change["expected_version"] != owner.saved["version"]:
+                if owner.mutate_reference:
+                    owner.entries["custom-real-model"]["version"] = "concurrently-changed"
+                    owner.entries["custom-real-model"]["configured"]["ModelRatio"] = 7
+                if owner.conflict or any(change["expected_version"] != owner.entries[change["model_name"]]["version"]
+                                         for change in payload["changes"]):
                     self.send_response(409)
                     self.end_headers()
                     return
-                owner.saved["configured"] = change["pricing"]
+                for change in payload["changes"]:
+                    owner.entries[change["model_name"]]["configured"] = change["pricing"]
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b'{"success":true}')
@@ -207,6 +310,52 @@ class IntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(SyncError, "another"):
                 self.syncer.run(apply=True)
         self.assertEqual(self.patches, 0)
+
+    def redirected_alias(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE channels SET model_mapping = ?", (json.dumps({"test-model": "custom-real-model"}),))
+        self.entries["custom-real-model"] = entry({"ModelRatio": 0.02, "CompletionRatio": 4}, "custom-real-model")
+
+    def test_redirect_target_not_in_abilities_is_loaded_and_copied(self):
+        self.redirected_alias()
+        result = self.syncer.run(apply=True)
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(self.saved["configured"]["ModelRatio"], 0.02)
+        self.assertEqual(result["models"], 1)
+        self.assertEqual(result["matched"][0]["source"], "newapi/custom-real-model")
+
+    def test_concurrent_reference_edit_is_not_overwritten(self):
+        self.redirected_alias()
+        self.mutate_reference = True
+        old = copy.deepcopy(self.saved)
+        with self.assertRaisesRegex(SyncError, "409"):
+            self.syncer.run(apply=True)
+        self.assertEqual(self.saved, old)
+        self.assertEqual(self.entries["custom-real-model"]["configured"]["ModelRatio"], 7)
+
+
+class RouteTests(unittest.TestCase):
+    def test_chain_self_mapping_and_cycle(self):
+        self.assertEqual(mapping_target("auto", {"auto": "middle", "middle": "real", "real": "real"}), "real")
+        self.assertEqual(mapping_target("real", {"real": "real"}), "real")
+        self.assertEqual(mapping_target("auto", {"auto": ""}), "auto")
+        with self.assertRaisesRegex(SyncError, "cycle"):
+            mapping_target("auto", {"auto": "middle", "middle": "auto"})
+
+    def test_only_serving_channels_and_active_routes_are_used(self):
+        with closing(sqlite3.connect(":memory:")) as conn:
+            conn.execute("CREATE TABLE abilities (model TEXT, channel_id INTEGER, enabled INTEGER)")
+            conn.execute("CREATE TABLE channels (id INTEGER, status INTEGER, model_mapping TEXT)")
+            conn.executemany("INSERT INTO channels VALUES (?, ?, ?)", [(1, 1, '{"auto":"real"}'),
+                (2, 2, '{"auto":"wrong-disabled"}'), (3, 1, '{"auto":"irrelevant"}'),
+                (4, 2, '{"future":"future-real"}'), (5, 1, 'broken json')])
+            conn.executemany("INSERT INTO abilities VALUES (?, ?, ?)", [("auto", 1, 0), ("auto", 1, 1),
+                ("auto", 2, 0), ("different-model", 3, 1), ("future", 4, 0), ("invalid", 5, 1)])
+            routes = channel_routes(conn)
+            self.assertEqual([route["target"] for route in routes["auto"]], ["real"])
+            self.assertEqual(routes["different-model"][0]["target"], "different-model")
+            self.assertEqual(routes["future"][0]["target"], "future-real")
+            self.assertIn("error", routes["invalid"][0])
 
 
 class ConfigurationTests(unittest.TestCase):

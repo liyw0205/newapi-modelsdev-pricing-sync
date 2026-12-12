@@ -12,6 +12,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 import threading
@@ -27,6 +28,10 @@ LOG = logging.getLogger("pricing-sync")
 
 
 class SyncError(RuntimeError):
+    pass
+
+
+class NoModelMatch(SyncError):
     pass
 
 
@@ -119,55 +124,202 @@ def source_index(catalog, providers):
     return index, qualified
 
 
-def make_plan(entries, catalog, config):
+def model_name_variants(name):
+    """Prefer exact IDs, then remove only leading tags and namespace segments."""
+    current = name.strip()
+    variants = []
+    while current:
+        if current not in variants:
+            variants.append(current)
+        untagged = re.sub(r"^(?:\[[^\[\]]*\])+\s*", "", current).strip()
+        if untagged != current:
+            current = untagged
+        elif "/" in current:
+            current = current.split("/", 1)[1].strip()
+        else:
+            break
+    return variants
+
+
+def mapping_target(name, mapping):
+    current, visited = name, {name}
+    while mapping.get(current):
+        target = mapping[current]
+        if target == current:
+            return current
+        if target in visited:
+            raise SyncError("channel model mapping contains a cycle")
+        visited.add(target)
+        current = target
+    return current
+
+
+def channel_routes(conn):
+    routes = {}
+    rows = conn.execute(
+        "SELECT abilities.model, channels.id, channels.status, MAX(abilities.enabled), channels.model_mapping "
+        "FROM abilities JOIN channels ON channels.id = abilities.channel_id "
+        "WHERE abilities.model IS NOT NULL AND abilities.model <> '' "
+        "GROUP BY abilities.model, channels.id ORDER BY channels.id")
+    for name, channel_id, status, enabled, raw in rows:
+        route = {"channel_id": channel_id, "active": status == 1 and enabled == 1, "target": name}
+        try:
+            mapping = json.loads(raw) if raw else {}
+            if mapping is None:
+                mapping = {}
+            if not isinstance(mapping, dict) or any(not isinstance(value, str) for value in mapping.values()):
+                raise SyncError("invalid channel model mapping")
+            route["target"] = mapping_target(name, mapping)
+        except (ValueError, SyncError) as exc:
+            route["error"] = str(exc) if isinstance(exc, SyncError) else "invalid channel model mapping JSON"
+        routes.setdefault(name, []).append(route)
+    for name, values in routes.items():
+        active = [route for route in values if route["active"]]
+        routes[name] = active or values
+    return routes
+
+
+def check_ratio_billing(entry):
+    old = entry.get("configured") or {}
+    effective = entry.get("effective") or {}
+    if not isinstance(old, dict) or not isinstance(effective, dict):
+        raise SyncError("invalid existing pricing")
+    for values in (old, effective):
+        if ("ModelPrice" in values or "billing_setting.billing_expr" in values
+                or values.get("billing_setting.billing_mode", "ratio") != "ratio"
+                or values.get("billing_setting.plugin_billing_expr")):
+            raise SyncError("per-call or expression billing (left unchanged)")
+    if entry.get("plugin_variants") or entry.get("usage_schema"):
+        raise SyncError("task plugin pricing (left unchanged)")
+
+
+def same_prices(left, right):
+    return left.keys() == right.keys() and all(
+        math.isclose(value, right[key], rel_tol=1e-10, abs_tol=1e-12) for key, value in left.items())
+
+
+def catalog_price(name, index, qualified):
+    for variant in model_name_variants(name):
+        candidates = index.get(variant) or ([qualified[variant]] if variant in qualified else [])
+        if not candidates:
+            continue
+        prices = token_prices(candidates[0][2])
+        if any(not same_prices(prices, token_prices(candidate[2])) for candidate in candidates[1:]):
+            raise SyncError("ambiguous provider prices")
+        provider, source_model, _ = candidates[0]
+        return {"source": provider + "/" + source_model, "matched_name": variant,
+                "model_id": source_model, "prices": prices}
+    raise NoModelMatch("no authoritative model match after removing leading tags/namespaces")
+
+
+def target_price(name, original, index, qualified, references):
+    variants = model_name_variants(name)
+    # A redirected model with custom billing must not be converted to a flat alias price.
+    if name != original and name in references:
+        check_ratio_billing(references[name])
+    try:
+        result = catalog_price(name, index, qualified)
+        if result["model_id"] != original and result["model_id"] in references:
+            check_ratio_billing(references[result["model_id"]])
+        return result
+    except NoModelMatch:
+        for variant in variants:
+            if variant == original:
+                continue
+            target = references.get(variant)
+            if not target or "ModelRatio" not in (target.get("configured") or {}):
+                continue
+            check_ratio_billing(target)
+            configured = target["configured"]
+            effective = target.get("effective") or {}
+            prices = {"ModelRatio": number(configured["ModelRatio"], "configured target ModelRatio")}
+            for key in ["CompletionRatio", "CacheRatio", "CreateCacheRatio"]:
+                value = effective.get(key, configured.get(key))
+                if value is not None:
+                    prices[key] = number(value, "configured target " + key)
+            if "CompletionRatio" not in prices:
+                raise SyncError("redirect target has no reliable completion ratio")
+            if not isinstance(target.get("version"), str) or not target["version"]:
+                raise SyncError("redirect target is missing its pricing version")
+            return {"source": "newapi/" + variant, "matched_name": variant, "prices": prices,
+                    "reference": target}
+        raise NoModelMatch("no models.dev price or explicitly configured target token price") from None
+
+
+def make_plan(entries, catalog, config, routes=None, references=None):
     index, qualified = source_index(catalog, config.get("providers", PROVIDERS))
     aliases = config.get("aliases", {})
     excluded = set(config.get("exclude_models", []))
+    routes = routes or {}
+    references = references or {entry["model_name"]: entry for entry in entries}
+    dependencies = {}
     changes, skipped, matched = [], [], []
     for entry in entries:
         name = entry["model_name"]
+        details = []
         try:
             if name in excluded:
                 raise SyncError("excluded by configuration")
+            check_ratio_billing(entry)
             old = entry.get("configured") or {}
-            effective = entry.get("effective") or {}
-            if not isinstance(old, dict) or not isinstance(effective, dict):
-                raise SyncError("invalid existing pricing")
-            for values in (old, effective):
-                if ("ModelPrice" in values or "billing_setting.billing_expr" in values
-                        or values.get("billing_setting.billing_mode", "ratio") != "ratio"
-                        or values.get("billing_setting.plugin_billing_expr")):
-                    raise SyncError("per-call or expression billing (left unchanged)")
-            if entry.get("plugin_variants") or entry.get("usage_schema"):
-                raise SyncError("task plugin pricing (left unchanged)")
             if name in aliases:
                 if aliases[name] not in qualified:
                     raise SyncError("explicit alias target not found")
-                candidates = [qualified[aliases[name]]]
+                candidate = qualified[aliases[name]]
+                resolutions = [{"source": aliases[name], "matched_name": candidate[1],
+                                "prices": token_prices(candidate[2])}]
             else:
-                candidates = index.get(name, [])
-            if not candidates:
-                raise SyncError("no exact authoritative model match")
-            candidates_with_prices = [(candidate, token_prices(candidate[2])) for candidate in candidates]
-            prices = candidates_with_prices[0][1]
-            if any(value != prices for _, value in candidates_with_prices[1:]):
-                raise SyncError("ambiguous provider prices")
+                resolutions = []
+                for route in routes.get(name, [{"target": name}]):
+                    detail = {key: value for key, value in route.items() if key != "active"}
+                    try:
+                        if route.get("error"):
+                            raise SyncError(route["error"])
+                        resolution = target_price(route["target"], name, index, qualified, references)
+                        resolutions.append(resolution)
+                        detail.update({key: value for key, value in resolution.items() if key != "reference"})
+                    except SyncError as exc:
+                        detail["error"] = str(exc)
+                    details.append(detail)
+                if any(detail.get("error") for detail in details):
+                    if len(details) == 1:
+                        raise SyncError(details[0]["error"])
+                    raise SyncError("channel targets have different, unavailable or unsupported prices; global alias left unchanged")
+            prices = resolutions[0]["prices"]
+            if any(not same_prices(prices, resolution["prices"]) for resolution in resolutions[1:]):
+                raise SyncError("channel redirect targets have different prices; global alias price left unchanged")
             draft = copy.deepcopy(old)
             draft.update(prices)
             changed = any(key not in old or not isinstance(old[key], (int, float))
                           or not math.isclose(old[key], value, rel_tol=1e-10, abs_tol=1e-12)
                           for key, value in prices.items())
-            provider, source_model, _ = candidates[0]
-            matched.append({"model": name, "source": provider + "/" + source_model,
-                            "prices": prices, "changed": changed})
             if changed:
                 version = entry.get("version")
                 if not isinstance(version, str) or not version:
                     raise SyncError("missing pricing version")
                 changes.append({"model_name": name, "expected_version": version, "pricing": draft})
+                dependencies[name] = [resolution["reference"] for resolution in resolutions if resolution.get("reference")]
+            matched.append({"model": name, "source": resolutions[0]["source"],
+                            "prices": prices, "changed": changed, "targets": details})
         except SyncError as exc:
-            skipped.append({"model": name, "reason": str(exc)})
-    return {"changes": changes, "matched": matched, "skipped": skipped}
+            skipped.append({"model": name, "reason": str(exc), "targets": details})
+    # No-op version checks keep copied target prices consistent with the same atomic write.
+    planned = {change["model_name"]: change for change in changes}
+    deferred = {name for name, targets in dependencies.items() if any(
+        target["model_name"] in planned and planned[target["model_name"]]["pricing"] != target["configured"]
+        for target in targets)}
+    if deferred:
+        for item in matched:
+            if item["model"] in deferred:
+                skipped.append({"model": item["model"], "reason": "referenced target is repriced in this batch; alias deferred",
+                                "targets": item["targets"]})
+        changes = [change for change in changes if change["model_name"] not in deferred]
+        matched = [item for item in matched if item["model"] not in deferred]
+    changed_names = {change["model_name"] for change in changes}
+    guards = {target["model_name"]: {"model_name": target["model_name"], "expected_version": target["version"],
+              "pricing": target["configured"]} for name in changed_names for target in dependencies.get(name, [])}
+    checks = [guard for name, guard in guards.items() if name not in changed_names]
+    return {"changes": changes, "checks": checks, "matched": matched, "skipped": skipped}
 
 
 class PricingSync:
@@ -221,6 +373,10 @@ class PricingSync:
             return [row[0] for row in conn.execute(
                 "SELECT DISTINCT model FROM abilities WHERE model IS NOT NULL AND model <> '' ORDER BY model")]
 
+    def routes(self):
+        with closing(sqlite3.connect("file:" + self.db_path + "?mode=ro", uri=True, timeout=30)) as conn:
+            return channel_routes(conn)
+
     def snapshot(self, config, names):
         entries = []
         for offset in range(0, len(names), 40):
@@ -249,15 +405,23 @@ class PricingSync:
                 if not config.get("enabled", False) and apply:
                     raise SyncError("pricing sync is disabled")
                 catalog = self.request(config.get("source_url", "https://models.dev/api.json"))
-                entries = self.snapshot(config, self.models())
-                plan = make_plan(entries, catalog, config)
+                names = self.models()
+                routes = self.routes()
+                reference_names = set(names)
+                for name in names:
+                    for route in routes.get(name, [{"target": name}]):
+                        reference_names.update(model_name_variants(route["target"]))
+                references = {entry["model_name"]: entry for entry in self.snapshot(config, sorted(reference_names))}
+                entries = [references[name] for name in names]
+                plan = make_plan(entries, catalog, config, routes, references)
                 report.update({"models": len(entries), "matched": plan["matched"], "skipped": plan["skipped"],
                                "changed": len(plan["changes"]), "updated": 0})
                 if apply and plan["changes"]:
                     backup_name = "pricing-before-" + datetime.now(SHANGHAI).strftime("%Y%m%d-%H%M%S-%f") + ".json"
-                    json_write(self.state_dir / "backups" / backup_name, {"entries": entries, "changes": plan["changes"]})
+                    json_write(self.state_dir / "backups" / backup_name,
+                               {"entries": list(references.values()), "changes": plan["changes"], "checks": plan["checks"]})
                     report["backup"] = "backups/" + backup_name
-                    self.api(config, "/api/option/model_pricing", "PATCH", {"changes": plan["changes"]})
+                    self.api(config, "/api/option/model_pricing", "PATCH", {"changes": plan["changes"] + plan["checks"]})
                     report["updated"] = len(plan["changes"])
                     saved = {entry["model_name"]: entry for entry in
                              self.snapshot(config, [change["model_name"] for change in plan["changes"]])}
