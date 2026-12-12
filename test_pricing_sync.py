@@ -2,6 +2,7 @@ import copy
 from contextlib import closing
 from datetime import datetime
 import hashlib
+import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -325,6 +326,8 @@ class IntegrationTests(unittest.TestCase):
         self.conflict = False
         self.bad_snapshot = False
         self.source_failure = False
+        self.gzip_source = False
+        self.truncate_source = False
         self.mutate_target = False
         owner = self
 
@@ -344,9 +347,17 @@ class IntegrationTests(unittest.TestCase):
                     rows = [owner.entries.get(name, entry(name=name)) for name in names]
                     payload = {"success": True, "data": {"entries": [] if owner.bad_snapshot else rows}}
                     status = 200
+                body = json.dumps(payload).encode()
+                compressed = self.path == "/catalog" and owner.gzip_source
+                if compressed:
+                    body = gzip.compress(body)
+                    if owner.truncate_source:
+                        body = body[:-4]
                 self.send_response(status)
+                if compressed:
+                    self.send_header("Content-Encoding", "gzip")
                 self.end_headers()
-                self.wfile.write(json.dumps(payload).encode())
+                self.wfile.write(body)
 
             def do_PATCH(self):
                 owner.patches += 1
@@ -408,6 +419,24 @@ class IntegrationTests(unittest.TestCase):
         self.source_failure = False
         self.bad_snapshot = True
         with self.assertRaises(SyncError):
+            self.syncer.run(apply=True)
+        self.assertEqual(self.patches, 0)
+
+    def test_gzip_catalog_is_decoded_and_synced_idempotently(self):
+        self.gzip_source = True
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 1)
+        self.assertEqual(self.saved["configured"]["ModelRatio"], 1)
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 0)
+        self.assertEqual(self.patches, 1)
+
+    def test_truncated_and_oversized_gzip_catalog_never_patch(self):
+        self.gzip_source = True
+        self.truncate_source = True
+        with self.assertRaisesRegex(SyncError, "EOFError"):
+            self.syncer.run(apply=True)
+        self.truncate_source = False
+        self.source["padding"] = "x" * (16 * 1024 * 1024 + 1)
+        with self.assertRaisesRegex(SyncError, "exceeds 16 MiB"):
             self.syncer.run(apply=True)
         self.assertEqual(self.patches, 0)
 

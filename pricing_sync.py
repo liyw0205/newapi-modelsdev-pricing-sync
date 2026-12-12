@@ -7,6 +7,7 @@ import argparse
 import copy
 from contextlib import closing
 import fcntl
+import gzip
 import json
 import logging
 import math
@@ -320,13 +321,17 @@ class PricingSync:
 
     def request(self, url, method="GET", data=None, headers=None):
         request = Request(url, method=method, headers={"User-Agent": "Mozilla/5.0 newapi-pricing-sync/1.0",
-                          "Accept": "application/json", **(headers or {})},
+                          "Accept": "application/json", "Accept-Encoding": "gzip", **(headers or {})},
                           data=None if data is None else json.dumps(data, allow_nan=False).encode())
         if data is not None:
             request.add_header("Content-Type", "application/json")
         try:
             with build_opener(NoRedirect).open(request, timeout=60) as response:
-                body = response.read(16 * 1024 * 1024 + 1)
+                if response.headers.get("Content-Encoding", "").lower() == "gzip":
+                    with gzip.GzipFile(fileobj=response) as stream:
+                        body = stream.read(16 * 1024 * 1024 + 1)
+                else:
+                    body = response.read(16 * 1024 * 1024 + 1)
                 if len(body) > 16 * 1024 * 1024:
                     raise SyncError("JSON response exceeds 16 MiB")
                 return json.loads(body)
@@ -334,7 +339,7 @@ class PricingSync:
             if exc.code == 409:
                 raise SyncError("HTTP 409: pricing changed concurrently; no overwrite") from None
             raise SyncError("upstream HTTP " + str(exc.code)) from None
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, EOFError) as exc:
             raise SyncError("request failed: " + type(exc).__name__) from None
 
     def api(self, config, path, method="GET", data=None):
