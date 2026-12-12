@@ -133,6 +133,85 @@ class PlanTests(unittest.TestCase):
         result = make_plan([entry(name="provider/test-model")], source, {})
         self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 3)
 
+    def test_canonical_model_id_matches_qualified_bare_and_tagged_names(self):
+        source = catalog()
+        source["openai"]["models"]["test-model"]["canonical_model_id"] = "openai/release-1017"
+        for name in ["release-1017", "openai/release-1017", "[ais]provider/release-1017"]:
+            with self.subTest(name=name):
+                result = make_plan([entry(name=name)], source, {})
+                self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 1)
+                self.assertEqual(result["matched"][0]["source"], "openai/test-model")
+                self.assertEqual(result["matched"][0]["targets"][0]["canonical_model_id"], "openai/release-1017")
+        for name in ["release", "release-1018", "release-1017-latest"]:
+            self.assertFalse(make_plan([entry(name=name)], source, {})["changes"])
+
+    def test_auto_uses_single_successful_canonical_channel_without_existing_prices(self):
+        source = catalog()
+        source["openai"]["models"]["test-model"]["canonical_model_id"] = "openai/release-1017"
+        target = entry({"ModelRatio": 0.02, "CompletionRatio": 4}, "release-1017")
+        target.pop("version")
+        routes = {"auto": [{"channel_id": 1, "priority": 20, "target": "unknown"},
+                            {"channel_id": 2, "priority": 10, "target": "release-1017-free"},
+                            {"channel_id": 3, "target": "release-1017"}]}
+        result = make_plan([entry(name="auto")], source, {}, routes, {"release-1017": target})
+        self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 1)
+        self.assertEqual(result["matched"][0]["selected_channel_id"], 3)
+        self.assertEqual(result["matched"][0]["source"], "openai/test-model")
+        self.assertFalse(result["skipped"])
+        self.assertTrue(all(detail.get("error") for detail in result["matched"][0]["targets"][:2]))
+
+    def test_exact_and_provider_qualified_ids_win_over_canonical_aliases(self):
+        source = catalog()
+        other = copy.deepcopy(source["openai"]["models"]["test-model"])
+        other.update({"id": "other-model", "canonical_model_id": "openai/test-model",
+                      "cost": {"input": 6, "output": 12}})
+        source["openai"]["models"]["other-model"] = other
+        for name in ["test-model", "openai/test-model"]:
+            result = make_plan([entry(name=name)], source, {})
+            self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 1)
+            self.assertEqual(result["matched"][0]["source"], "openai/test-model")
+
+    def test_identical_canonical_alias_prices_use_stable_source_id(self):
+        source = catalog()
+        model = source["openai"]["models"]["test-model"]
+        model["canonical_model_id"] = "openai/release-1017"
+        other = copy.deepcopy(model)
+        other["id"] = "another-model"
+        source["openai"]["models"]["another-model"] = other
+        result = make_plan([entry(name="release-1017")], source, {})
+        self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 1)
+        self.assertEqual(result["matched"][0]["source"], "openai/another-model")
+
+    def test_conflicting_canonical_prices_do_not_block_another_channel(self):
+        source = catalog()
+        model = source["openai"]["models"]["test-model"]
+        model["canonical_model_id"] = "openai/release-1017"
+        other = copy.deepcopy(model)
+        other.update({"id": "other-model", "cost": {"input": 6, "output": 12}})
+        source["openai"]["models"]["other-model"] = other
+        self.assertFalse(make_plan([entry(name="release-1017")], source, {})["changes"])
+        routes = {"auto": [{"channel_id": 1, "target": "release-1017"},
+                            {"channel_id": 2, "target": "test-model"}]}
+        result = make_plan([entry(name="auto")], source, {}, routes)
+        self.assertEqual(result["matched"][0]["selected_channel_id"], 2)
+        self.assertIn("ambiguous", result["matched"][0]["targets"][0]["error"])
+
+    def test_canonical_metadata_cannot_claim_another_provider_namespace(self):
+        for canonical in [None, True, [], {}, "", "relay/release-1017"]:
+            source = catalog()
+            source["openai"]["models"]["test-model"]["canonical_model_id"] = canonical
+            with self.subTest(canonical=canonical):
+                self.assertFalse(make_plan([entry(name="release-1017")], source, {})["changes"])
+
+    def test_canonical_matching_preserves_target_billing_protection(self):
+        source = catalog()
+        source["openai"]["models"]["test-model"]["canonical_model_id"] = "openai/release-1017"
+        for target in [entry({"ModelPrice": 0}, "release-1017"),
+                       entry({"billing_setting.billing_mode": "tiered_expr"}, "test-model")]:
+            result = make_plan([entry(name="auto")], source, {}, {"auto": [{"target": "release-1017"}]},
+                               {target["model_name"]: target})
+            self.assertFalse(result["changes"])
+
     def test_redirect_uses_actual_model_not_alias_catalog_price(self):
         current = entry(name="auto")
         source = catalog()
@@ -473,6 +552,25 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(result["matched"][0]["source"], "openai/official-real-model")
         self.assertEqual([change["model_name"] for change in self.patch_changes], ["test-model"])
         self.assertEqual(self.entries["official-real-model"]["configured"]["ModelRatio"], 0.02)
+
+    def test_single_canonical_channel_is_synced_and_verified_idempotently(self):
+        self.redirected_alias()
+        self.source["openai"]["models"]["official-real-model"]["canonical_model_id"] = "openai/release-1017"
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE channels SET model_mapping = ?", (json.dumps({"test-model": "release-1017"}),))
+            conn.execute("INSERT INTO channels VALUES (2, 1, ?, 10)", (json.dumps({"test-model": "unknown"}),))
+            conn.execute("INSERT INTO abilities VALUES ('test-model', 2, 1)")
+        self.entries["release-1017"] = entry({"ModelRatio": 7}, "release-1017")
+        self.assertEqual(self.syncer.run()["changed"], 1)
+        self.assertEqual(self.patches, 0)
+        result = self.syncer.run(apply=True)
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(self.saved["configured"]["ModelRatio"], 1)
+        self.assertEqual(result["matched"][0]["source"], "openai/official-real-model")
+        self.assertEqual(result["matched"][0]["selected_channel_id"], 1)
+        self.assertEqual(self.entries["release-1017"]["configured"]["ModelRatio"], 7)
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 0)
+        self.assertEqual(self.patches, 1)
 
     def test_missing_catalog_target_never_copies_existing_price_or_writes(self):
         self.redirected_alias("custom-real-model")

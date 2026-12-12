@@ -110,6 +110,7 @@ def source_index(catalog, providers):
         raise SyncError("models.dev returned an empty or invalid catalog")
     index = {}
     qualified = {}
+    canonical_index = {}
     for provider in providers:
         models = catalog.get(provider, {}).get("models", {})
         if not isinstance(models, dict):
@@ -120,9 +121,15 @@ def source_index(catalog, providers):
             candidate = (provider, key, model)
             index.setdefault(key, []).append(candidate)
             qualified[provider + "/" + key] = candidate
+            canonical = model.get("canonical_model_id")
+            if isinstance(canonical, str) and canonical.startswith(provider + "/"):
+                for variant in model_name_variants(canonical):
+                    canonical_index.setdefault(variant, []).append(candidate)
     if not qualified:
         raise SyncError("no configured providers found in models.dev")
-    return index, qualified
+    for candidates in canonical_index.values():
+        candidates.sort(key=lambda candidate: candidate[:2])
+    return index, qualified, canonical_index
 
 
 def model_name_variants(name):
@@ -205,32 +212,37 @@ def same_prices(left, right):
         math.isclose(value, right[key], rel_tol=1e-10, abs_tol=1e-12) for key, value in left.items())
 
 
-def catalog_price(name, index, qualified):
+def catalog_price(name, index, qualified, canonical_index):
     for variant in model_name_variants(name):
-        candidates = index.get(variant) or ([qualified[variant]] if variant in qualified else [])
+        candidates = (index.get(variant) or ([qualified[variant]] if variant in qualified else [])
+                      or canonical_index.get(variant, []))
         if not candidates:
             continue
         prices = token_prices(candidates[0][2])
         if any(not same_prices(prices, token_prices(candidate[2])) for candidate in candidates[1:]):
-            raise SyncError("ambiguous provider prices")
+            raise SyncError("ambiguous models.dev prices")
         provider, source_model, _ = candidates[0]
-        return {"source": provider + "/" + source_model, "matched_name": variant,
-                "model_id": source_model, "prices": prices}
+        result = {"source": provider + "/" + source_model, "matched_name": variant,
+                  "model_id": source_model, "prices": prices}
+        canonical = candidates[0][2].get("canonical_model_id")
+        if isinstance(canonical, str) and canonical:
+            result["canonical_model_id"] = canonical
+        return result
     raise NoModelMatch("no models.dev model match after removing leading tags/namespaces")
 
 
-def target_price(name, original, index, qualified, references):
+def target_price(name, original, index, qualified, canonical_index, references):
     # A redirected model with custom billing must not be converted to a flat alias price.
     if name != original and name in references:
         check_ratio_billing(references[name])
-    result = catalog_price(name, index, qualified)
+    result = catalog_price(name, index, qualified, canonical_index)
     if result["model_id"] != original and result["model_id"] in references:
         check_ratio_billing(references[result["model_id"]])
     return result
 
 
 def make_plan(entries, catalog, config, routes=None, references=None):
-    index, qualified = source_index(catalog, config.get("providers", PROVIDERS))
+    index, qualified, canonical_index = source_index(catalog, config.get("providers", PROVIDERS))
     aliases = config.get("aliases", {})
     excluded = set(config.get("exclude_models", []))
     routes = routes or {}
@@ -266,7 +278,7 @@ def make_plan(entries, catalog, config, routes=None, references=None):
                             raise SyncError(route["error"])
                         if is_free_model(route["target"]):
                             raise SyncError("free redirect target excluded for non-free model")
-                        candidate = target_price(route["target"], name, index, qualified, references)
+                        candidate = target_price(route["target"], name, index, qualified, canonical_index, references)
                         detail.update(candidate)
                         detail["selected"] = resolution is None
                         if resolution is None:
