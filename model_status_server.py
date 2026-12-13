@@ -327,6 +327,60 @@ def empty_status(group: str, model: str, window: Dict[str, Any], green: float, y
     }
 
 
+def add_log(item: Dict[str, Any], row: sqlite3.Row, window: Dict[str, Any]) -> None:
+    created = int(row["created_at"] or 0)
+    slot_index = int((created - window["start"]) // window["slot_seconds"])
+    slot_index = min(max(0, slot_index), len(item["slot_data"]) - 1)
+    slot = item["slot_data"][slot_index]
+    slot["total_requests"] += 1
+    item["total_requests"] += 1
+    item["last_request_at"] = max(item["last_request_at"], created)
+    if int(row["type"]) == LOG_TYPE_CONSUME:
+        slot["success_count"] += 1
+        item["success_count"] += 1
+        for field in ("quota", "prompt_tokens", "completion_tokens"):
+            item[field] += int(row[field] or 0)
+        item["_use_time_total"] = item.get("_use_time_total", 0) + int(row["use_time"] or 0)
+    else:
+        slot["error_count"] += 1
+        item["error_count"] += 1
+
+
+def finish_status(item: Dict[str, Any], recent: List[sqlite3.Row], green: float, yellow: float) -> None:
+    total = int(item["total_requests"])
+    success = int(item["success_count"])
+    error = int(item["error_count"])
+    item["success_rate"] = rounded_percent(success / total * 100.0) if total else 100.0
+    item["error_rate"] = rounded_percent(error / total * 100.0) if total else 0.0
+    if success:
+        item["avg_use_time"] = rounded_percent(item.get("_use_time_total", 0) / success)
+    item["current_status"] = status_color(item["success_rate"], total, green, yellow)
+    item["status"] = legacy_status(item["current_status"])
+    item["requests"] = success
+    item["generated_at"] = now_ts()
+    for slot in item["slot_data"]:
+        count = int(slot["total_requests"])
+        slot["success_rate"] = rounded_percent(slot["success_count"] / count * 100.0) if count else 100.0
+        slot["status"] = status_color(slot["success_rate"], count, green, yellow)
+
+    frts, speeds = [], []
+    for row in recent:
+        frt = parse_frt(row["other"])
+        if frt > 0:
+            frts.append(frt)
+        speed = output_speed(
+            int(row["completion_tokens"] or 0), int(row["use_time"] or 0),
+            int(row["is_stream"] or 0), frt,
+        )
+        if speed > 0:
+            speeds.append(speed)
+    if frts:
+        item["recent_avg_first_response_time"] = sum(frts) / len(frts)
+    if speeds:
+        item["recent_avg_output_token_speed"] = sum(speeds) / len(speeds)
+    item.pop("_use_time_total", None)
+
+
 def build_statuses() -> List[Dict[str, Any]]:
     conn = connect_ro()
     try:
@@ -342,10 +396,21 @@ def build_statuses() -> List[Dict[str, Any]]:
         keywords = ignored_error_keywords(options)
         targets = load_targets(conn, options)
         target_set = set(targets)
+        channel_names = {
+            int(row["id"]): str(row["name"] or f"渠道 #{row['id']}")
+            for row in conn.execute("SELECT id, name FROM channels")
+        }
+        channel_targets = conn.execute(
+            """
+            SELECT abilities."group" AS grp, abilities.model, abilities.channel_id
+            FROM abilities JOIN channels ON channels.id = abilities.channel_id
+            WHERE abilities.enabled = 1 AND channels.status = 1
+            """
+        ).fetchall()
 
         rows = conn.execute(
             """
-            SELECT model_name, "group" AS grp, type, created_at, quota,
+            SELECT model_name, "group" AS grp, channel_id, type, created_at, quota,
                    prompt_tokens, completion_tokens, use_time, is_stream,
                    content, other
             FROM logs
@@ -360,7 +425,7 @@ def build_statuses() -> List[Dict[str, Any]]:
         # recent metrics: last 10 consume logs per target overall (not limited by window in Futu)
         recent_rows = conn.execute(
             """
-            SELECT model_name, "group" AS grp, created_at, completion_tokens, use_time, is_stream, other
+            SELECT model_name, "group" AS grp, channel_id, created_at, completion_tokens, use_time, is_stream, other
             FROM logs
             WHERE type = ?
               AND model_name IS NOT NULL
@@ -377,103 +442,62 @@ def build_statuses() -> List[Dict[str, Any]]:
     for group, model in targets:
         bucket[(group, model)] = empty_status(group, model, window, green, yellow)
 
+    channels: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+
+    def channel_status(group: str, model: str, channel_id: int) -> Dict[str, Any]:
+        key = (group, model, channel_id)
+        if key not in channels:
+            item = empty_status(group, model, window, green, yellow)
+            item["channel_id"] = channel_id
+            item["channel_name"] = channel_names.get(
+                channel_id, f"已删除渠道 #{channel_id}" if channel_id else "未知渠道"
+            )
+            channels[key] = item
+        return channels[key]
+
+    for row in channel_targets:
+        group = (row["grp"] or "default").strip() or "default"
+        model = (row["model"] or "").strip()
+        if (group, model) in target_set:
+            channel_status(group, model, int(row["channel_id"] or 0))
+
     for row in rows:
         model = (row["model_name"] or "").strip()
         group = (row["grp"] or "default").strip() or "default"
         key = (group, model)
         if key not in target_set:
             continue
-        item = bucket[key]
-        created = int(row["created_at"] or 0)
         log_type = int(row["type"] or 0)
         if log_type == LOG_TYPE_ERROR and should_ignore_error(row["content"], row["other"], keywords):
             continue
 
-        slot_index = int((created - window["start"]) // window["slot_seconds"])
-        if slot_index < 0:
-            continue
-        if slot_index >= len(item["slot_data"]):
-            slot_index = len(item["slot_data"]) - 1
-        slot = item["slot_data"][slot_index]
-
-        slot["total_requests"] += 1
-        item["total_requests"] += 1
-        item["last_request_at"] = max(int(item["last_request_at"] or 0), created)
-
-        if log_type == LOG_TYPE_CONSUME:
-            slot["success_count"] += 1
-            item["success_count"] += 1
-            item["quota"] += int(row["quota"] or 0)
-            item["prompt_tokens"] += int(row["prompt_tokens"] or 0)
-            item["completion_tokens"] += int(row["completion_tokens"] or 0)
-            item["_use_time_total"] = item.get("_use_time_total", 0) + int(row["use_time"] or 0)
-        elif log_type == LOG_TYPE_ERROR:
-            slot["error_count"] += 1
-            item["error_count"] += 1
+        add_log(bucket[key], row, window)
+        add_log(channel_status(group, model, int(row["channel_id"] or 0)), row, window)
 
     recent_acc: Dict[Tuple[str, str], List[sqlite3.Row]] = defaultdict(list)
+    recent_channels: Dict[Tuple[str, str, int], List[sqlite3.Row]] = defaultdict(list)
     for row in recent_rows:
         model = (row["model_name"] or "").strip()
         group = (row["grp"] or "default").strip() or "default"
         key = (group, model)
         if key not in target_set:
             continue
-        if len(recent_acc[key]) >= 10:
-            continue
-        recent_acc[key].append(row)
+        if len(recent_acc[key]) < 10:
+            recent_acc[key].append(row)
+        channel_key = (group, model, int(row["channel_id"] or 0))
+        if channel_key in channels and len(recent_channels[channel_key]) < 10:
+            recent_channels[channel_key].append(row)
+
+    for key, item in channels.items():
+        finish_status(item, recent_channels[key], green, yellow)
+        bucket[key[:2]].setdefault("channels", []).append(item)
 
     out: List[Dict[str, Any]] = []
     for key in targets:
         item = bucket[key]
-        total = int(item["total_requests"])
-        success = int(item["success_count"])
-        error = int(item["error_count"])
-        if total > 0:
-            item["success_rate"] = rounded_percent(success / total * 100.0)
-            item["error_rate"] = rounded_percent(error / total * 100.0)
-        else:
-            item["success_rate"] = 100.0
-            item["error_rate"] = 0.0
-        if success > 0:
-            item["avg_use_time"] = rounded_percent(item.get("_use_time_total", 0) / success)
-        item["current_status"] = status_color(item["success_rate"], total, green, yellow)
-        item["status"] = legacy_status(item["current_status"])
-        item["requests"] = success
-        item["generated_at"] = now_ts()
-
-        for slot in item["slot_data"]:
-            st = int(slot["total_requests"])
-            if st > 0:
-                slot["success_rate"] = rounded_percent(slot["success_count"] / st * 100.0)
-            else:
-                slot["success_rate"] = 100.0
-            slot["status"] = status_color(slot["success_rate"], st, green, yellow)
-
-        frt_total = 0.0
-        frt_count = 0
-        speed_total = 0.0
-        speed_count = 0
-        for row in recent_acc.get(key, []):
-            frt = parse_frt(row["other"])
-            if frt > 0:
-                frt_total += frt
-                frt_count += 1
-            speed = output_speed(
-                int(row["completion_tokens"] or 0),
-                int(row["use_time"] or 0),
-                int(row["is_stream"] or 0),
-                frt,
-            )
-            if speed > 0:
-                speed_total += speed
-                speed_count += 1
-        if frt_count:
-            item["recent_avg_first_response_time"] = frt_total / frt_count
-        if speed_count:
-            item["recent_avg_output_token_speed"] = speed_total / speed_count
-
-        item.pop("_use_time_total", None)
-        if total > hide:
+        finish_status(item, recent_acc[key], green, yellow)
+        item.setdefault("channels", []).sort(key=lambda c: (-c["total_requests"], c["channel_id"]))
+        if item["total_requests"] > hide:
             out.append(item)
     return out
 

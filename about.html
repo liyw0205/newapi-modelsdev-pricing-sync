@@ -69,6 +69,17 @@
     align-items: center;
   }
 
+  .ms-toolbar {
+    display: grid;
+    gap: 12px;
+    max-width: 100%;
+  }
+
+  .ms-refresh-row {
+    display: flex;
+    justify-content: flex-end;
+  }
+
   .ms-input,
   .ms-select,
   .ms-btn {
@@ -158,6 +169,87 @@
     gap: 12px;
     justify-content: space-between;
     align-items: flex-start;
+  }
+
+  .ms-card-top > :first-child {
+    min-width: 0;
+  }
+
+  .ms-status-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+  }
+
+  .ms-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    padding: 8px;
+  }
+
+  .ms-icon-btn svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .ms-btn:focus-visible,
+  .ms-input:focus-visible,
+  .ms-select:focus-visible {
+    outline: 2px solid var(--ms-green);
+    outline-offset: 2px;
+  }
+
+  .ms-btn:active {
+    transform: translateY(1px);
+  }
+
+  .ms-dialog {
+    width: min(960px, calc(100% - 32px));
+    max-height: calc(100dvh - 32px);
+    margin: auto;
+    padding: 0;
+    color: var(--ms-text);
+    background: var(--ms-bg);
+    border: 1px solid var(--ms-border);
+    border-radius: 8px;
+  }
+
+  .ms-dialog::backdrop {
+    background: rgba(0, 0, 0, 0.4);
+  }
+
+  .ms-dialog-header {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 16px;
+    background: var(--ms-bg);
+    border-bottom: 1px solid var(--ms-border);
+  }
+
+  .ms-dialog-title {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .ms-dialog-body {
+    padding: 16px;
+  }
+
+  .ms-meta > div,
+  .ms-subtitle {
+    overflow-wrap: anywhere;
   }
 
   .ms-model-name {
@@ -305,6 +397,16 @@
       min-width: 160px;
       width: 100%;
     }
+
+    .ms-toolbar {
+      width: 100%;
+    }
+
+    .ms-controls .ms-select {
+      flex: 1 1 140px;
+      min-width: 0;
+      max-width: 100%;
+    }
   }
 </style>
 
@@ -314,15 +416,22 @@
       <h2 class="ms-title" id="ms-title">全站模型状态</h2>
       <div class="ms-subtitle" id="ms-updated">最后更新: -</div>
     </div>
-    <div class="ms-controls">
-      <input class="ms-input" id="ms-search" type="search" placeholder="搜索模型名称" />
-      <select class="ms-select" id="ms-group"></select>
-      <select class="ms-select" id="ms-sort">
-        <option value="requests_desc">请求次数降序</option>
-        <option value="success_rate_asc">成功率升序</option>
-        <option value="name">名称</option>
-      </select>
-      <button class="ms-btn" id="ms-refresh" type="button">刷新</button>
+    <div class="ms-toolbar">
+      <div class="ms-controls">
+        <input class="ms-input" id="ms-search" type="search" placeholder="搜索模型名称" aria-label="搜索模型名称" />
+        <select class="ms-select" id="ms-group" aria-label="分组筛选"></select>
+        <select class="ms-select" id="ms-sort" aria-label="排序">
+          <option value="requests_desc">请求次数降序</option>
+          <option value="success_rate_asc">成功率升序</option>
+          <option value="name">名称</option>
+        </select>
+        <select class="ms-select" id="ms-channel" aria-label="渠道筛选">
+          <option value="">全部渠道</option>
+        </select>
+      </div>
+      <div class="ms-refresh-row">
+        <button class="ms-btn" id="ms-refresh" type="button">刷新</button>
+      </div>
     </div>
   </div>
 
@@ -348,6 +457,21 @@
 
   <div id="ms-message" class="ms-empty" style="display:none;"></div>
   <div class="ms-grid" id="ms-grid"></div>
+  <dialog class="ms-dialog" id="ms-details" aria-labelledby="ms-details-title">
+    <div class="ms-dialog-header">
+      <div>
+        <h3 class="ms-dialog-title" id="ms-details-title">模型详情</h3>
+        <div class="ms-subtitle" id="ms-details-summary"></div>
+      </div>
+      <button class="ms-btn ms-icon-btn" id="ms-details-close" type="button" aria-label="关闭模型详情" title="关闭">
+        <!-- Lucide X, ISC license -->
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+      </button>
+    </div>
+    <div class="ms-dialog-body">
+      <div class="ms-grid" id="ms-details-grid"></div>
+    </div>
+  </dialog>
 </div>
 
 <script>
@@ -368,7 +492,8 @@
     available: true,
     loading: false,
     lastUpdated: null,
-    timer: null
+    timer: null,
+    detail: null
   };
 
   var els = {
@@ -377,6 +502,7 @@
     updated: document.getElementById("ms-updated"),
     search: document.getElementById("ms-search"),
     group: document.getElementById("ms-group"),
+    channel: document.getElementById("ms-channel"),
     sort: document.getElementById("ms-sort"),
     refresh: document.getElementById("ms-refresh"),
     message: document.getElementById("ms-message"),
@@ -385,7 +511,12 @@
     statRequests: document.getElementById("ms-stat-requests"),
     statRate: document.getElementById("ms-stat-rate"),
     statBad: document.getElementById("ms-stat-bad"),
-    statGood: document.getElementById("ms-stat-good")
+    statGood: document.getElementById("ms-stat-good"),
+    details: document.getElementById("ms-details"),
+    detailsTitle: document.getElementById("ms-details-title"),
+    detailsSummary: document.getElementById("ms-details-summary"),
+    detailsGrid: document.getElementById("ms-details-grid"),
+    detailsClose: document.getElementById("ms-details-close")
   };
 
   function apiUrl(path) {
@@ -506,6 +637,7 @@
   function visibleStatuses() {
     var keyword = String(els.search.value || "").trim().toLowerCase();
     var groupFilter = els.group.value || "";
+    var channelFilter = els.channel.value || "";
     var sortMode = els.sort.value || "requests_desc";
     var items = state.statuses.filter(function (item) {
       var groupName = item.group_name || item.group || "default";
@@ -517,6 +649,15 @@
           return String(value).toLowerCase().indexOf(keyword) >= 0;
         });
     });
+
+    if (channelFilter) {
+      items = items.map(function (item) {
+        var channel = (item.channels || []).find(function (entry) {
+          return String(entry.channel_id) === channelFilter;
+        });
+        return channel ? Object.assign({}, channel, { channels: item.channels }) : null;
+      }).filter(Boolean);
+    }
 
     items.sort(function (a, b) {
       if (sortMode === "success_rate_asc") {
@@ -550,6 +691,24 @@
     });
     els.group.innerHTML = html;
     if (current && groups[current]) els.group.value = current;
+  }
+
+  function fillChannels(items) {
+    var current = els.channel.value || "";
+    var channels = new Map();
+    items.forEach(function (item) {
+      (item.channels || []).forEach(function (channel) {
+        channels.set(String(channel.channel_id), channel.channel_name);
+      });
+    });
+    var entries = Array.from(channels).sort(function (a, b) {
+      return String(a[1]).localeCompare(String(b[1])) || Number(a[0]) - Number(b[0]);
+    });
+    els.channel.innerHTML = '<option value="">全部渠道</option>' + entries.map(function (entry) {
+      return '<option value="' + escapeHtml(entry[0]) + '">' +
+        escapeHtml(entry[1]) + " (#" + escapeHtml(entry[0]) + ")</option>";
+    }).join("");
+    if (channels.has(current)) els.channel.value = current;
   }
 
   function escapeHtml(value) {
@@ -588,25 +747,37 @@
     );
   }
 
-  function renderCard(status) {
+  function renderCard(status, channelDetail) {
     var meta = statusMeta(status.current_status);
     var groupName = status.group_name || status.group || "default";
     var modelName = status.model_name || "-";
     var displayName = status.display_name || modelName;
+    var detailKey = JSON.stringify([status.group || "default", modelName]);
+    var heading = channelDetail ? status.channel_name : displayName;
     return (
       '<div class="ms-card">' +
         '<div class="ms-card-top">' +
           "<div>" +
-            '<div class="ms-model-name">' + escapeHtml(displayName) + "</div>" +
+            '<div class="ms-model-name">' + escapeHtml(heading) + "</div>" +
             '<div class="ms-meta">' +
               "<div>分组：" + escapeHtml(groupName) + "</div>" +
               "<div>模型：" + escapeHtml(modelName) + "</div>" +
+              (channelDetail ? "<div>渠道 ID：" + escapeHtml(status.channel_id) + "</div>" :
+                (status.channel_name ? "<div>渠道：" + escapeHtml(status.channel_name) + "</div>" : "")) +
             "</div>" +
             '<div class="ms-meta" style="margin-top:4px;grid-template-columns:1fr">' +
               "<div>" + formatNumber(status.total_requests || 0) + " 总请求</div>" +
             "</div>" +
           "</div>" +
-          '<span class="ms-tag ' + meta.key + '">' + escapeHtml(meta.label) + "</span>" +
+          '<div class="ms-status-actions">' +
+            '<span class="ms-tag ' + meta.key + '">' + escapeHtml(meta.label) + "</span>" +
+            (channelDetail ? "" :
+              '<button class="ms-btn ms-icon-btn" type="button" data-view="' + escapeHtml(detailKey) +
+                '" aria-label="查看 ' + escapeHtml(displayName) + ' 的渠道详情" title="查看渠道详情">' +
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+                  '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>' +
+                "</svg></button>") +
+          "</div>" +
         "</div>" +
         '<div class="ms-metrics">' +
           '<div><div class="ms-metric-label">成功率</div><div class="ms-metric-value">' +
@@ -628,6 +799,20 @@
     );
   }
 
+  function renderDetails() {
+    if (!state.detail) return;
+    var item = state.statuses.find(function (entry) {
+      return entry.group === state.detail[0] && entry.model_name === state.detail[1];
+    });
+    els.detailsTitle.textContent = state.detail[1] + " · 渠道详情";
+    var channels = item && Array.isArray(item.channels) ? item.channels : [];
+    els.detailsSummary.textContent = "分组：" + state.detail[0] + " · " +
+      channels.length + " 个渠道 · " + formatNumber(item && item.total_requests) + " 总请求";
+    els.detailsGrid.innerHTML = channels.length ? channels.map(function (channel) {
+      return renderCard(channel, true);
+    }).join("") : '<div class="ms-empty">暂无渠道状态数据</div>';
+  }
+
   function showMessage(text, isError) {
     els.message.style.display = "block";
     els.message.className = isError ? "ms-error" : "ms-empty";
@@ -644,6 +829,7 @@
     var title = (state.config && state.config.site_title) || "全站模型状态";
     els.title.textContent = title;
     els.updated.textContent = "最后更新: " + formatDateTime(state.lastUpdated);
+    renderDetails();
 
     if (!state.available) {
       showMessage("模型状态暂未公开，请管理员开启 public_embed_enabled。", true);
@@ -656,6 +842,7 @@
     }
 
     fillGroups(state.statuses);
+    fillChannels(state.statuses);
     var items = visibleStatuses();
     var stats = overview(items);
     els.statModels.textContent = formatNumber(stats.totalModels);
@@ -670,7 +857,7 @@
     }
 
     hideMessage();
-    els.grid.innerHTML = items.map(renderCard).join("");
+    els.grid.innerHTML = items.map(function (item) { return renderCard(item, false); }).join("");
   }
 
   function clearTimer() {
@@ -727,6 +914,19 @@
 
   els.search.addEventListener("input", render);
   els.group.addEventListener("change", render);
+  els.channel.addEventListener("change", render);
+  els.grid.addEventListener("click", function (event) {
+    var button = event.target.closest("button[data-view]");
+    if (!button) return;
+    state.detail = JSON.parse(button.dataset.view);
+    renderDetails();
+    els.details.showModal();
+  });
+  els.detailsClose.addEventListener("click", function () { els.details.close(); });
+  els.details.addEventListener("close", function () { state.detail = null; });
+  els.details.addEventListener("click", function (event) {
+    if (event.target === els.details) els.details.close();
+  });
   els.sort.addEventListener("change", function () {
     els.sort.dataset.userChanged = "1";
     render();
