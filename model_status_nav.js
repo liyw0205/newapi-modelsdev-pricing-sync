@@ -5,6 +5,11 @@
   const destination = "/model-status";
   let viewer = null;
   let activeMenuRoot = null;
+  const mobile = () => window.innerWidth < 768;
+  const appHeader = () => document.querySelector(".app-layout .semi-layout-header")
+    || document.querySelector(".app-layout header")
+    || document.querySelector(".semi-layout-header")
+    || document.querySelector("header");
 
   const visible = (element) => {
     const rect = element.getBoundingClientRect();
@@ -95,22 +100,24 @@
     if (!viewer) return;
     const menu = findMenu();
     if (menu) activeMenuRoot = menu.root;
-    const compact = window.innerWidth < 720;
+    const compact = mobile();
     const rect = activeMenuRoot?.getBoundingClientRect();
-    const header = compact ? document.querySelector(".app-layout > header") : null;
+    const header = compact ? appHeader() : null;
     const top = header ? Math.ceil(header.getBoundingClientRect().bottom) : 64;
     viewer.style.top = compact ? `${top}px` : "0px";
     viewer.style.left = compact ? "0px" : `${Math.max(0, Math.round(rect?.right || 0))}px`;
   };
 
   const closeMobileSidebar = () => {
-    const header = document.querySelector(".app-layout > header");
-    if (!header) return;
-    const button = Array.from(header.querySelectorAll("button")).find((candidate) => {
+    const header = appHeader();
+    const buttons = Array.from((header || document).querySelectorAll("button"));
+    const button = buttons.find((candidate) => {
       const labelText = candidate.getAttribute("aria-label") || "";
-      const iconClass = candidate.querySelector("svg")?.getAttribute("class") || "";
-      return /close/i.test(iconClass)
-        || /关闭侧边栏|關閉側邊欄|close sidebar/i.test(labelText);
+      const hasCloseIcon = Array.from(candidate.querySelectorAll("[class]")).some((element) =>
+        /close/i.test(element.getAttribute("class") || ""),
+      );
+      return hasCloseIcon
+        || /关闭侧边栏|關閉側邊欄|close sidebar|fermer.*latérale|закрыть.*панель|サイドバー折りたたみ|đóng.*bên/i.test(labelText);
     });
     button?.click();
   };
@@ -137,18 +144,11 @@
     viewer.setAttribute("aria-label", label);
 
     const frame = document.createElement("iframe");
-    frame.src = destination;
+    frame.src = `${destination}?embed=1`;
     frame.title = label;
     frame.setAttribute("loading", "eager");
 
-    const close = document.createElement("button");
-    close.className = "newapi-model-status-close";
-    close.type = "button";
-    close.title = "关闭模型状态";
-    close.setAttribute("aria-label", "关闭模型状态");
-    close.addEventListener("click", closeViewer);
-
-    viewer.append(frame, close);
+    viewer.append(frame);
     document.body.appendChild(viewer);
     document.getElementById(entryId)?.setAttribute("data-model-status-active", "true");
     entryLink()?.setAttribute("aria-current", "page");
@@ -187,7 +187,7 @@
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (openViewer(menu.root) && window.innerWidth < 720) closeMobileSidebar();
+      if (openViewer(menu.root) && mobile()) closeMobileSidebar();
     });
     if (viewer) {
       entry.setAttribute("data-model-status-active", "true");
@@ -205,17 +205,6 @@
       z-index: 98; background: #f6f8fb;
     }
     #newapi-model-status-embed iframe { display: block; width: 100%; height: 100%; border: 0; }
-    #newapi-model-status-embed .newapi-model-status-close {
-      position: absolute; top: 8px; right: 8px; z-index: 1; width: 32px; height: 32px;
-      display: grid; place-items: center; border: 1px solid #cbd5e1; border-radius: 4px;
-      background: #fff; color: #334155; cursor: pointer;
-    }
-    #newapi-model-status-embed .newapi-model-status-close::before,
-    #newapi-model-status-embed .newapi-model-status-close::after {
-      position: absolute; width: 14px; height: 2px; content: ""; background: currentColor;
-    }
-    #newapi-model-status-embed .newapi-model-status-close::before { transform: rotate(45deg); }
-    #newapi-model-status-embed .newapi-model-status-close::after { transform: rotate(-45deg); }
     #${entryId}[data-model-status-active="true"] { background: rgba(100, 116, 139, 0.14); }
     .${linkClass} .newapi-model-status-icon {
       display: inline-flex; align-items: flex-end; justify-content: center;

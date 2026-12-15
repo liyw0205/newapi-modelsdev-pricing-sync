@@ -7,6 +7,11 @@
   3) 若你的 Futu/增强版 model-status 不在当前同源，修改 CONFIG.apiBase
   4) 需在增强版里开启 public_embed_enabled
 -->
+<script>
+  if (new URLSearchParams(window.location.search).get("embed") === "1") {
+    document.documentElement.classList.add("ms-embedded");
+  }
+</script>
 <style>
   :root {
     --ms-bg: #f6f8fb;
@@ -54,6 +59,10 @@
     margin: 0;
     font-size: 22px;
     font-weight: 700;
+  }
+
+  .ms-embedded .ms-title {
+    display: none;
   }
 
   .ms-subtitle {
