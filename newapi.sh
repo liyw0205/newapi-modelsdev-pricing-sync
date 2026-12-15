@@ -327,6 +327,7 @@ start_inject_sidecar() {
   [ -f "$db_mount/one-api.db" ] || die "数据库不存在: $db_mount/one-api.db"
   revision="$(sha256sum "$INJECT_SERVER_FILE" "$PRICING_FILE" "$INJECT_NAV_FILE" | sha256sum | awk '{print $1}')"
   current_revision="$(docker inspect "$INJECT_MS_NAME" --format '{{ index .Config.Labels "newapi.inject.revision" }}' 2>/dev/null || true)"
+  python3 "$INJECT_NAV_PATCHER" install "$INJECT_NGINX_FILE"
 
   # Official app stays internal; proxy owns public 5999.
   if container_running new-api; then
@@ -378,10 +379,16 @@ start_inject_sidecar() {
   fi
 
   if container_running "$INJECT_PROXY_NAME"; then
-    echo "注入代理已在运行"
-  else
+    if docker exec "$INJECT_PROXY_NAME" cat /etc/nginx/conf.d/default.conf | cmp -s - "$INJECT_NGINX_FILE"; then
+      echo "注入代理配置已是最新"
+    else
+      echo "重建注入代理以加载最新 Nginx 配置..."
+      docker rm -f "$INJECT_PROXY_NAME" >/dev/null
+    fi
+  fi
+
+  if ! container_running "$INJECT_PROXY_NAME"; then
     echo "启动注入代理..."
-    docker rm -f "$INJECT_PROXY_NAME" >/dev/null 2>&1 || true
     # free host port first
     local owner
     owner="$(publish_port_owner || true)"
@@ -401,16 +408,11 @@ start_inject_sidecar() {
       -v "$INJECT_NGINX_FILE:/etc/nginx/conf.d/default.conf:ro" \
       -v "$INJECT_PAGE_FILE:/usr/share/nginx/html/model-status.html:ro" \
       nginx:1.27-alpine >/dev/null
-  fi
-
-  python3 "$INJECT_NAV_PATCHER" install "$INJECT_NGINX_FILE"
-  if container_running "$INJECT_PROXY_NAME"; then
     if ! docker exec "$INJECT_PROXY_NAME" nginx -t; then
-      python3 "$INJECT_NAV_PATCHER" remove "$INJECT_NGINX_FILE"
-      docker exec "$INJECT_PROXY_NAME" nginx -t >/dev/null 2>&1 || true
-      docker exec "$INJECT_PROXY_NAME" nginx -s reload >/dev/null 2>&1 || true
-      die "Nginx rejected the NewAPI sidebar injection; managed directives were removed"
+      docker rm -f "$INJECT_PROXY_NAME" >/dev/null 2>&1 || true
+      die "Nginx rejected the NewAPI proxy configuration"
     fi
+  else
     docker exec "$INJECT_PROXY_NAME" nginx -s reload
   fi
 }
