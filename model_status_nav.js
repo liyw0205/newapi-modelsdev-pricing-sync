@@ -1,6 +1,6 @@
 (() => {
   const entryId = "newapi-model-status-menu-entry";
-  const linkId = "newapi-model-status-menu-link";
+  const linkClass = "newapi-model-status-menu-link";
   const label = "模型状态";
   const destination = "/model-status";
   let viewer = null;
@@ -56,7 +56,8 @@
     item.querySelectorAll("[id]").forEach((element) => element.removeAttribute("id"));
 
     item.id = entryId;
-    link.id = linkId;
+    if (link !== item) link.id = `${entryId}-link`;
+    link.classList.add(linkClass);
     link.setAttribute("href", destination);
     link.setAttribute("aria-label", label);
     link.removeAttribute("aria-current");
@@ -89,6 +90,11 @@
     return item;
   };
 
+  const entryLink = () => {
+    const entry = document.getElementById(entryId);
+    return entry?.matches("a[href]") ? entry : entry?.querySelector("a[href]");
+  };
+
   const updateViewerPosition = () => {
     if (!viewer) return;
     const menu = findMenu();
@@ -105,7 +111,7 @@
     activeMenuRoot = null;
     const entry = document.getElementById(entryId);
     entry?.removeAttribute("data-model-status-active");
-    document.getElementById(linkId)?.removeAttribute("aria-current");
+    entryLink()?.removeAttribute("aria-current");
   };
 
   const openViewer = (menuRoot) => {
@@ -134,7 +140,7 @@
     viewer.append(frame, close);
     document.body.appendChild(viewer);
     document.getElementById(entryId)?.setAttribute("data-model-status-active", "true");
-    document.getElementById(linkId)?.setAttribute("aria-current", "page");
+    entryLink()?.setAttribute("aria-current", "page");
     updateViewerPosition();
   };
 
@@ -178,7 +184,7 @@
   const style = document.createElement("style");
   style.textContent = `
     #${entryId} { list-style: none; }
-    #${linkId} { text-decoration: none; }
+    .${linkClass} { text-decoration: none; }
     #newapi-model-status-embed {
       position: fixed; top: 0; right: 0; bottom: 0; left: 0;
       z-index: 2147483000; background: #f6f8fb;
@@ -196,11 +202,11 @@
     #newapi-model-status-embed .newapi-model-status-close::before { transform: rotate(45deg); }
     #newapi-model-status-embed .newapi-model-status-close::after { transform: rotate(-45deg); }
     #${entryId}[data-model-status-active="true"] { background: rgba(100, 116, 139, 0.14); }
-    #${linkId} .newapi-model-status-icon {
+    .${linkClass} .newapi-model-status-icon {
       display: inline-flex; align-items: flex-end; justify-content: center;
       gap: 2px; width: 16px; height: 16px; flex: 0 0 16px;
     }
-    #${linkId} .newapi-model-status-icon span {
+    .${linkClass} .newapi-model-status-icon span {
       display: block; width: 3px; border-radius: 1px; background: currentColor;
     }
   `;
