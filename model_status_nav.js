@@ -26,16 +26,10 @@
     });
 
   const findMenu = () => {
-    const appSider = document.querySelector(".app-sider");
-    if (appSider) {
-      if (!visible(appSider)) return null;
-      const links = menuLinks(appSider);
-      return links.length >= 3 ? { root: appSider, links } : null;
-    }
-
     const roots = Array.from(document.querySelectorAll(
-      "aside, [class*='sidebar'], [class*='Sidebar'], [class*='sider'], [class*='Sider']",
+      ".app-sider, [data-sidebar='sidebar'], [data-slot='sidebar'], aside, [class*='sidebar'], [class*='Sidebar'], [class*='sider'], [class*='Sider']",
     )).filter((root) => {
+      if (root.matches("[data-slot='sidebar-wrapper']")) return false;
       if (!visible(root)) return false;
       const rect = root.getBoundingClientRect();
       return rect.left < 120 && rect.width >= 48 && rect.width <= 440
@@ -109,9 +103,26 @@
   };
 
   const closeMobileSidebar = () => {
+    const sidebar = document.querySelector(
+      "[data-sidebar='sidebar'][data-mobile='true'][data-open], [data-slot='sidebar'][data-mobile='true'][data-open]",
+    );
+    if (sidebar) {
+      const trigger = document.querySelector("button[data-sidebar='trigger']");
+      const closeButton = sidebar.querySelector("button[data-slot='sheet-close']");
+      if (trigger) {
+        trigger.click();
+        return;
+      }
+      if (closeButton) {
+        closeButton.click();
+        return;
+      }
+      sidebar.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      return;
+    }
+
     const header = appHeader();
-    const buttons = Array.from((header || document).querySelectorAll("button"));
-    const button = buttons.find((candidate) => {
+    const button = Array.from((header || document).querySelectorAll("button")).find((candidate) => {
       const labelText = candidate.getAttribute("aria-label") || "";
       const hasCloseIcon = Array.from(candidate.querySelectorAll("[class]")).some((element) =>
         /close/i.test(element.getAttribute("class") || ""),
@@ -171,7 +182,10 @@
 
   const install = () => {
     const menu = findMenu();
-    if (!menu) return;
+    if (!menu) {
+      document.getElementById(entryId)?.remove();
+      return;
+    }
     const existing = document.getElementById(entryId);
     if (existing && menu.root.contains(existing)) return;
     existing?.remove();
@@ -202,7 +216,7 @@
     .${linkClass} { text-decoration: none; }
     #newapi-model-status-embed {
       position: fixed; top: 0; right: 0; bottom: 0; left: 0;
-      z-index: 98; background: #f6f8fb;
+      z-index: 30; background: #f6f8fb;
     }
     #newapi-model-status-embed iframe { display: block; width: 100%; height: 100%; border: 0; }
     #${entryId}[data-model-status-active="true"] { background: rgba(100, 116, 139, 0.14); }
