@@ -69,7 +69,10 @@
       }
     }
 
-    link.replaceChildren();
+    const contentRoot = item.matches("a[href]")
+      ? item.querySelector("[class*='sidebar-nav-item'], [class*='navigation-item']") || link
+      : link;
+    contentRoot.replaceChildren();
     const icon = document.createElement("span");
     icon.className = "newapi-model-status-icon";
     icon.setAttribute("aria-hidden", "true");
@@ -81,7 +84,7 @@
     const text = document.createElement("span");
     text.className = "newapi-model-status-label";
     text.textContent = label;
-    link.append(icon, text);
+    contentRoot.append(icon, text);
 
     return item;
   };
