@@ -57,7 +57,6 @@ def inject_block(indent: str) -> str:
         inner + START,
         inner + 'proxy_set_header Accept-Encoding "";',
         inner + "sub_filter_once on;",
-        inner + "sub_filter_types text/html;",
         inner + f"sub_filter '{REPLACE_TAG}' '{REPLACE_TAG}{SCRIPT_TAG}';",
         inner + END,
     ])
