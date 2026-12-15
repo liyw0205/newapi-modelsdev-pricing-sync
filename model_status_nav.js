@@ -170,9 +170,12 @@
   window.addEventListener("resize", updateViewerPosition);
 
   const install = () => {
-    if (document.getElementById(entryId)) return;
     const menu = findMenu();
     if (!menu) return;
+    const existing = document.getElementById(entryId);
+    if (existing && menu.root.contains(existing)) return;
+    existing?.remove();
+
     const template = menu.links.find((link) => link !== menu.links[0]) || menu.links[0];
     const entry = makeEntry(template);
     const host = template.closest(
