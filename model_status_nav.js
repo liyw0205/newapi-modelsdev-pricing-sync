@@ -21,8 +21,15 @@
     });
 
   const findMenu = () => {
+    const appSider = document.querySelector(".app-sider");
+    if (appSider) {
+      if (!visible(appSider)) return null;
+      const links = menuLinks(appSider);
+      return links.length >= 3 ? { root: appSider, links } : null;
+    }
+
     const roots = Array.from(document.querySelectorAll(
-      "aside, nav, [role='navigation'], [class*='sidebar'], [class*='Sidebar'], [class*='sider'], [class*='Sider']",
+      "aside, [class*='sidebar'], [class*='Sidebar'], [class*='sider'], [class*='Sider']",
     )).filter((root) => {
       if (!visible(root)) return false;
       const rect = root.getBoundingClientRect();
@@ -32,17 +39,6 @@
 
     roots.sort((a, b) => a.getBoundingClientRect().width - b.getBoundingClientRect().width);
     if (roots.length) return { root: roots[0], links: menuLinks(roots[0]) };
-
-    const anchors = menuLinks(document).filter((link) => link.getBoundingClientRect().left < 320);
-    for (const anchor of anchors) {
-      let parent = anchor.parentElement;
-      for (let depth = 0; parent && depth < 6; depth += 1, parent = parent.parentElement) {
-        const links = menuLinks(parent);
-        const rect = parent.getBoundingClientRect();
-        if (links.length >= 3 && rect.left < 80 && rect.width >= 48 && rect.width <= 440
-          && rect.height >= 160) return { root: parent, links };
-      }
-    }
     return null;
   };
 
@@ -101,7 +97,22 @@
     if (menu) activeMenuRoot = menu.root;
     const compact = window.innerWidth < 720;
     const rect = activeMenuRoot?.getBoundingClientRect();
+    const header = compact ? document.querySelector(".app-layout > header") : null;
+    const top = header ? Math.ceil(header.getBoundingClientRect().bottom) : 64;
+    viewer.style.top = compact ? `${top}px` : "0px";
     viewer.style.left = compact ? "0px" : `${Math.max(0, Math.round(rect?.right || 0))}px`;
+  };
+
+  const closeMobileSidebar = () => {
+    const header = document.querySelector(".app-layout > header");
+    if (!header) return;
+    const button = Array.from(header.querySelectorAll("button")).find((candidate) => {
+      const labelText = candidate.getAttribute("aria-label") || "";
+      const iconClass = candidate.querySelector("svg")?.getAttribute("class") || "";
+      return /close/i.test(iconClass)
+        || /关闭侧边栏|關閉側邊欄|close sidebar/i.test(labelText);
+    });
+    button?.click();
   };
 
   const closeViewer = () => {
@@ -117,7 +128,7 @@
   const openViewer = (menuRoot) => {
     if (viewer) {
       closeViewer();
-      return;
+      return false;
     }
     activeMenuRoot = menuRoot;
     viewer = document.createElement("div");
@@ -142,6 +153,7 @@
     document.getElementById(entryId)?.setAttribute("data-model-status-active", "true");
     entryLink()?.setAttribute("aria-current", "page");
     updateViewerPosition();
+    return true;
   };
 
   document.addEventListener("click", (event) => {
@@ -172,7 +184,7 @@
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      openViewer(menu.root);
+      if (openViewer(menu.root) && window.innerWidth < 720) closeMobileSidebar();
     });
     if (viewer) {
       entry.setAttribute("data-model-status-active", "true");
@@ -187,7 +199,7 @@
     .${linkClass} { text-decoration: none; }
     #newapi-model-status-embed {
       position: fixed; top: 0; right: 0; bottom: 0; left: 0;
-      z-index: 2147483000; background: #f6f8fb;
+      z-index: 98; background: #f6f8fb;
     }
     #newapi-model-status-embed iframe { display: block; width: 100%; height: 100%; border: 0; }
     #newapi-model-status-embed .newapi-model-status-close {
