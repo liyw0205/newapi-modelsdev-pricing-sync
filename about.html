@@ -118,7 +118,7 @@
 
   .ms-stats {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 12px;
     margin-bottom: 16px;
   }
@@ -154,6 +154,66 @@
     font-size: 12px;
   }
 
+  .ms-stat-token-breakdown {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    margin-top: 4px;
+    color: var(--ms-muted);
+    font-size: 10px;
+    line-height: 1.35;
+  }
+
+  .ms-token-summary {
+    display: grid;
+    gap: 2px;
+    margin-top: 8px;
+    min-width: 0;
+    padding: 6px 8px;
+    border: 1px solid var(--ms-border);
+    border-radius: 6px;
+    background: var(--ms-soft);
+    color: var(--ms-muted);
+    font-size: 11px;
+    overflow-wrap: anywhere;
+  }
+
+  .ms-token-total {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .ms-token-total strong {
+    color: var(--ms-text);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ms-token-value {
+    display: flex;
+    align-items: baseline;
+    justify-content: flex-end;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .ms-token-rate {
+    color: var(--ms-muted);
+    font-size: 10px;
+    white-space: nowrap;
+  }
+
+  .ms-token-breakdown {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    color: var(--ms-muted);
+    font-size: 10px;
+    line-height: 1.35;
+  }
+
   .ms-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -162,6 +222,7 @@
 
   .ms-card {
     padding: 16px;
+    min-width: 0;
   }
 
   .ms-card-top {
@@ -172,6 +233,7 @@
   }
 
   .ms-card-top > :first-child {
+    flex: 1 1 0;
     min-width: 0;
   }
 
@@ -332,14 +394,16 @@
 
   .ms-slots {
     display: flex;
-    gap: 3px;
+    gap: 2px;
     height: 22px;
     overflow: hidden;
+    min-width: 0;
+    width: 100%;
   }
 
   .ms-slot {
     flex: 1 1 0;
-    min-width: 3px;
+    min-width: 0;
     border-radius: 1px;
   }
 
@@ -398,8 +462,13 @@
     pointer-events: none;
   }
 
+  @media (max-width: 1200px) {
+    .ms-stats {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+
   @media (max-width: 960px) {
-    .ms-stats,
     .ms-grid {
       grid-template-columns: 1fr;
     }
@@ -423,6 +492,12 @@
       max-width: 100%;
     }
   }
+
+  @media (max-width: 600px) {
+    .ms-stats {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
 </style>
 
 <div class="ms-root" id="ms-root">
@@ -435,6 +510,7 @@
       <div class="ms-controls">
         <input class="ms-input" id="ms-search" type="search" placeholder="搜索模型名称" aria-label="搜索模型名称" />
         <select class="ms-select" id="ms-group" aria-label="分组筛选"></select>
+        <select class="ms-select" id="ms-window" aria-label="时间范围筛选"></select>
         <select class="ms-select" id="ms-sort" aria-label="排序">
           <option value="requests_desc">请求次数降序</option>
           <option value="success_rate_asc">成功率升序</option>
@@ -458,6 +534,16 @@
     <div class="ms-stat">
       <div class="ms-stat-label">总请求</div>
       <div class="ms-stat-value" id="ms-stat-requests">0</div>
+    </div>
+    <div class="ms-stat">
+      <div class="ms-stat-label">总 Token</div>
+      <div class="ms-stat-value" id="ms-stat-total-tokens">0</div>
+      <div class="ms-stat-token-breakdown" id="ms-stat-total-token-breakdown"></div>
+    </div>
+    <div class="ms-stat">
+      <div class="ms-stat-label">筛选 Token</div>
+      <div class="ms-stat-value" id="ms-stat-filtered-tokens">0</div>
+      <div class="ms-stat-token-breakdown" id="ms-stat-filtered-token-breakdown"></div>
     </div>
     <div class="ms-stat">
       <div class="ms-stat-label">平均成功率</div>
@@ -517,6 +603,7 @@
     updated: document.getElementById("ms-updated"),
     search: document.getElementById("ms-search"),
     group: document.getElementById("ms-group"),
+    window: document.getElementById("ms-window"),
     channel: document.getElementById("ms-channel"),
     sort: document.getElementById("ms-sort"),
     refresh: document.getElementById("ms-refresh"),
@@ -524,6 +611,10 @@
     grid: document.getElementById("ms-grid"),
     statModels: document.getElementById("ms-stat-models"),
     statRequests: document.getElementById("ms-stat-requests"),
+    statTotalTokens: document.getElementById("ms-stat-total-tokens"),
+    statTotalTokenBreakdown: document.getElementById("ms-stat-total-token-breakdown"),
+    statFilteredTokens: document.getElementById("ms-stat-filtered-tokens"),
+    statFilteredTokenBreakdown: document.getElementById("ms-stat-filtered-token-breakdown"),
     statRate: document.getElementById("ms-stat-rate"),
     statBad: document.getElementById("ms-stat-bad"),
     statGood: document.getElementById("ms-stat-good"),
@@ -543,6 +634,43 @@
     var number = Number(value || 0);
     if (!Number.isFinite(number)) return "0";
     return new Intl.NumberFormat().format(number);
+  }
+
+  function formatTokens(value) {
+    var count = Math.max(0, Number(value) || 0);
+    var units = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]];
+    for (var i = 0; i < units.length; i += 1) {
+      if (count >= units[i][0]) {
+        var scaled = count / units[i][0];
+        return (scaled >= 100 ? Math.round(scaled) : Math.round(scaled * 10) / 10)
+          .toString() + units[i][1];
+      }
+    }
+    return formatNumber(count);
+  }
+
+  function tokenBreakdownHtml(stats) {
+    var input = Number(stats.inputTokens || 0);
+    var output = Number(stats.outputTokens || 0);
+    var cache = Number(stats.cacheTokens || 0);
+    var cacheRate = input > 0 ? (cache / input * 100).toFixed(1) + "%" : "—";
+    return "<span>输入 " + formatTokens(input) + "</span><span>输出 " + formatTokens(output) +
+      "</span><span>缓存 " + formatTokens(cache) + "</span><span>缓存率 " + cacheRate + "</span>";
+  }
+
+  function tokenBreakdown(status) {
+    var input = Number(status.input_tokens == null ? status.prompt_tokens || 0 : status.input_tokens);
+    var output = Number(status.completion_tokens || 0);
+    var cache = Number(status.cache_tokens || 0);
+    var total = Number(status.total_tokens == null ? input + output : status.total_tokens);
+    var cacheRate = input > 0 ? (cache / input * 100).toFixed(1) + "%" : "—";
+    var exact = "总 Token " + formatNumber(total) + " · 输入 " + formatNumber(input) +
+      " · 输出 " + formatNumber(output) + " · 缓存 " + formatNumber(cache) + " · 缓存率 " + cacheRate;
+    return '<div class="ms-token-summary" title="' + escapeHtml(exact) + '">' +
+      '<div class="ms-token-total"><span>总 Token</span><div class="ms-token-value"><strong>' + formatTokens(total) +
+      '</strong><span class="ms-token-rate">缓存率 ' + cacheRate + '</span></div></div>' +
+      '<div class="ms-token-breakdown"><span>输入 ' + formatTokens(input) + '</span><span>输出 ' +
+      formatTokens(output) + '</span><span>缓存 ' + formatTokens(cache) + '</span></div></div>';
   }
 
   function formatStatusPercent(value) {
@@ -643,16 +771,26 @@
     var totalModels = items.length;
     var totalRequests = 0;
     var successCount = 0;
+    var inputTokens = 0;
+    var outputTokens = 0;
+    var cacheTokens = 0;
     var counts = { green: 0, yellow: 0, red: 0 };
     items.forEach(function (item) {
       totalRequests += Number(item.total_requests || 0);
       successCount += Number(item.success_count || 0);
+      inputTokens += Number(item.input_tokens == null ? item.prompt_tokens || 0 : item.input_tokens);
+      outputTokens += Number(item.output_tokens == null ? item.completion_tokens || 0 : item.output_tokens);
+      cacheTokens += Number(item.cache_tokens || 0);
       var key = item.current_status || "green";
       counts[key] = (counts[key] || 0) + 1;
     });
     return {
       totalModels: totalModels,
       totalRequests: totalRequests,
+      totalTokens: items.reduce(function (sum, item) { return sum + Number(item.total_tokens || 0); }, 0),
+      inputTokens: inputTokens,
+      outputTokens: outputTokens,
+      cacheTokens: cacheTokens,
       successRate: totalRequests > 0 ? (successCount / totalRequests) * 100 : 100,
       statusCounts: counts
     };
@@ -717,6 +855,33 @@
     if (current && groups[current]) els.group.value = current;
   }
 
+  function fillWindows(config) {
+    var windows = Array.isArray(config && config.time_windows) ? config.time_windows : [];
+    if (!windows.length) {
+      windows = [
+        { label: "今日", value: "today" },
+        { label: "24h", value: "24h" },
+        { label: "7天", value: "7d" },
+        { label: "30天", value: "30d" }
+      ];
+    }
+    var current = state.window || config.current_window || config.default_window || windows[0].value;
+    if (!windows.some(function (entry) { return String(entry.value) === String(current); })) {
+      current = String(windows[0].value);
+    }
+    els.window.innerHTML = windows.map(function (entry) {
+      return '<option value="' + escapeHtml(entry.value) + '">' + escapeHtml(entry.label) + '</option>';
+    }).join("");
+    state.window = String(current);
+    els.window.value = state.window;
+  }
+
+  function windowLabel() {
+    var windows = state.config && Array.isArray(state.config.time_windows) ? state.config.time_windows : [];
+    var entry = windows.find(function (item) { return String(item.value) === String(state.window); });
+    return entry ? entry.label : (state.window || "-");
+  }
+
   function fillChannels(items) {
     var current = els.channel.value || "";
     var channels = new Map();
@@ -753,6 +918,32 @@
           '<div class="ms-slot-labels"><span>过去</span><span>现在</span></div>' +
         "</div>"
       );
+    }
+    // Bound the displayed cells while retaining every interval's request counts.
+    if (slots.length > 48) {
+      var combined = [];
+      var step = Math.ceil(slots.length / 48);
+      var config = state.config || {};
+      var green = Number(config.green_threshold == null ? 95 : config.green_threshold);
+      var yellow = Number(config.yellow_threshold == null ? 80 : config.yellow_threshold);
+      for (var i = 0; i < slots.length; i += step) {
+        var group = slots.slice(i, i + step);
+        var total = 0;
+        var success = 0;
+        group.forEach(function (slot) {
+          total += Number(slot.total_requests || 0);
+          success += Number(slot.success_count || 0);
+        });
+        var rate = total ? success * 100 / total : 100;
+        combined.push({
+          start_time: group[0].start_time,
+          end_time: group[group.length - 1].end_time,
+          total_requests: total,
+          success_rate: rate,
+          status: rate >= green ? "green" : rate >= yellow ? "yellow" : "red"
+        });
+      }
+      slots = combined;
     }
     var bars = slots.map(function (slot) {
       var total = Number(slot.total_requests || 0);
@@ -792,6 +983,7 @@
             '<div class="ms-meta" style="margin-top:4px;grid-template-columns:1fr">' +
               "<div>" + formatNumber(status.total_requests || 0) + " 总请求</div>" +
             "</div>" +
+            tokenBreakdown(status) +
           "</div>" +
           '<div class="ms-status-actions">' +
             '<span class="ms-tag ' + meta.key + '">' + escapeHtml(meta.label) + "</span>" +
@@ -835,7 +1027,7 @@
     var channels = item && Array.isArray(item.channels) ? item.channels : [];
     els.detailsSummary.textContent = "分组：" + state.detail[0] + " · " +
       channels.length + " 个渠道 · " + formatNumber(item && item.total_requests) + " 总请求 · " +
-      ((item && item.mappings) || []).length + " 种映射";
+      ((item && item.mappings) || []).length + " 种映射 · " + formatTokens(item && item.total_tokens) + " Token";
     els.detailsGrid.innerHTML = channels.length ? channels.map(function (channel) {
       return renderCard(channel, true);
     }).join("") : '<div class="ms-empty">暂无渠道状态数据</div>';
@@ -856,13 +1048,17 @@
   function render() {
     var title = (state.config && state.config.site_title) || "全站模型状态";
     els.title.textContent = title;
-    els.updated.textContent = "最后更新: " + formatDateTime(state.lastUpdated);
+    els.updated.textContent = "最后更新: " + formatDateTime(state.lastUpdated) + " · 时间范围: " + windowLabel();
     renderDetails();
 
     if (!state.available) {
       showMessage("模型状态暂未公开，请管理员开启 public_embed_enabled。", true);
       els.statModels.textContent = "0";
       els.statRequests.textContent = "0";
+      els.statTotalTokens.textContent = "0";
+      els.statTotalTokenBreakdown.textContent = "";
+      els.statFilteredTokens.textContent = "0";
+      els.statFilteredTokenBreakdown.textContent = "";
       els.statRate.textContent = "100.0%";
       els.statBad.textContent = "0";
       els.statGood.textContent = "正常 0";
@@ -873,8 +1069,16 @@
     fillChannels(state.statuses);
     var items = visibleStatuses();
     var stats = overview(items);
+    var allStats = overview(state.statuses);
+    var allTokens = allStats.totalTokens;
     els.statModels.textContent = formatNumber(stats.totalModels);
     els.statRequests.textContent = formatNumber(stats.totalRequests);
+    els.statTotalTokens.textContent = formatTokens(allTokens);
+    els.statTotalTokens.title = formatNumber(allTokens) + " tokens";
+    els.statTotalTokenBreakdown.innerHTML = tokenBreakdownHtml(allStats);
+    els.statFilteredTokens.textContent = formatTokens(stats.totalTokens);
+    els.statFilteredTokens.title = formatNumber(stats.totalTokens) + " tokens";
+    els.statFilteredTokenBreakdown.innerHTML = tokenBreakdownHtml(stats);
     els.statRate.textContent = formatStatusPercent(stats.successRate);
     els.statBad.textContent = formatNumber((stats.statusCounts.yellow || 0) + (stats.statusCounts.red || 0));
     els.statGood.textContent = "正常 " + formatNumber(stats.statusCounts.green || 0);
@@ -911,12 +1115,13 @@
   function loadData() {
     if (state.loading) return Promise.resolve();
     setLoading(true);
-    return Promise.all([
-      fetchJson(CONFIG.configPath),
-      fetchJson(CONFIG.statusPath)
-    ]).then(function (result) {
-      state.config = result[0] || {};
-      state.statuses = Array.isArray(result[1]) ? result[1] : [];
+    return fetchJson(CONFIG.configPath).then(function (config) {
+      state.config = config || {};
+      fillWindows(state.config);
+      var statusPath = CONFIG.statusPath + "?window=" + encodeURIComponent(state.window);
+      return fetchJson(statusPath);
+    }).then(function (statuses) {
+      state.statuses = Array.isArray(statuses) ? statuses : [];
       state.available = true;
       state.lastUpdated = new Date();
       if (state.config.sort_mode && !els.sort.dataset.userChanged) {
@@ -942,6 +1147,10 @@
 
   els.search.addEventListener("input", render);
   els.group.addEventListener("change", render);
+  els.window.addEventListener("change", function () {
+    state.window = els.window.value;
+    loadData();
+  });
   els.channel.addEventListener("change", render);
   els.grid.addEventListener("click", function (event) {
     var button = event.target.closest("button[data-view]");

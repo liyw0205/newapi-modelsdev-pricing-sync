@@ -1,5 +1,7 @@
 import json
 import sqlite3
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -77,6 +79,7 @@ class ChannelStatusTests(unittest.TestCase):
         channels = {c["channel_id"]: c for c in item["channels"]}
         self.assertEqual(set(channels), {1, 2, 3, 4, 99})
         self.assertEqual(channels[1]["success_rate"], 50)
+        self.assertEqual((item["prompt_tokens"], item["completion_tokens"], item["total_tokens"]), (20, 400, 420))
         self.assertEqual(channels[2]["success_rate"], 100)
         self.assertEqual(channels[2]["total_requests"], 1, "small channel counts are not hidden")
         self.assertEqual(channels[3]["total_requests"], 0)
@@ -84,7 +87,7 @@ class ChannelStatusTests(unittest.TestCase):
         self.assertEqual(channels[99]["channel_name"], "已删除渠道 #99")
         self.assertEqual(channels[1]["current_status"], "red")
         self.assertEqual(channels[2]["current_status"], "green")
-        for field in ("total_requests", "success_count", "error_count", "quota", "prompt_tokens", "completion_tokens"):
+        for field in ("total_requests", "success_count", "error_count", "quota", "prompt_tokens", "completion_tokens", "total_tokens"):
             self.assertEqual(sum(c[field] for c in item["channels"]), item[field], field)
         for index, slot in enumerate(item["slot_data"]):
             for field in ("total_requests", "success_count", "error_count"):
@@ -111,5 +114,48 @@ class ChannelStatusTests(unittest.TestCase):
         self.assertEqual(channels[2]["recent_avg_first_response_time"], 3000)
 
 
+class StatusCacheTests(unittest.TestCase):
+    def test_expired_snapshot_returns_while_one_background_refresh_runs(self):
+        started = threading.Event()
+        release = threading.Event()
+        original_cache = dict(status.CACHE)
+        original_building = status.CACHE["building"]
+
+        class OptionsConnection:
+            def close(self):
+                pass
+
+        def slow_build():
+            started.set()
+            release.wait(timeout=2)
+            return [{"model_name": "fresh"}]
+
+        key = "24h|30|95|80|2||"
+        with status.CACHE_READY:
+            status.CACHE.update(key=key, expires_at=time.time() - 1, data=[{"model_name": "stale"}], building=False)
+        try:
+            with patch.object(status, "connect_ro", return_value=OptionsConnection()), \
+                    patch.object(status, "option_map", return_value={}), \
+                    patch.object(status, "thresholds", return_value=(95, 80)), \
+                    patch.object(status, "window_minutes", return_value=1440), \
+                    patch.object(status, "slot_minutes", return_value=30), \
+                    patch.object(status, "hide_threshold", return_value=2), \
+                    patch.object(status, "refresh_seconds", return_value=1800), \
+                    patch.object(status, "window_key_from_minutes", return_value="24h"), \
+                    patch.object(status, "build_statuses", side_effect=slow_build):
+                self.assertEqual(status.get_cached_statuses(), [{"model_name": "stale"}])
+                self.assertTrue(started.wait(timeout=1), "background refresh did not start")
+                release.set()
+                deadline = time.monotonic() + 1
+                with status.CACHE_READY:
+                    while status.CACHE["building"] and time.monotonic() < deadline:
+                        status.CACHE_READY.wait(timeout=0.05)
+                self.assertEqual(status.CACHE["data"], [{"model_name": "fresh"}])
+        finally:
+            release.set()
+            with status.CACHE_READY:
+                status.CACHE.clear()
+                status.CACHE.update(original_cache)
+                status.CACHE["building"] = original_building
 if __name__ == "__main__":
     unittest.main()

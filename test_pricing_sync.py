@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlparse
 
 from configure_pricing_sync import configure
 from pricing_sync import (PricingSync, SHANGHAI, SyncError, json_read, json_write,
+                          BILLING_EXPR, BILLING_MODE,
                           channel_routes, make_plan, mapping_target, model_name_variants,
                           next_slot, schedule_slot, token_prices)
 from model_status_server import refresh_seconds
@@ -27,6 +28,13 @@ def catalog(cost=None, output=None):
 
 def entry(configured=None, name="test-model"):
     return {"model_name": name, "version": "test-version", "configured": configured or {}, "effective": {}}
+
+
+def tiered_catalog():
+    return catalog({"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125,
+                    "tiers": [{"input": 0.2, "output": 0.75, "cache_read": 0.02, "cache_write": 0.25,
+                               "tier": {"type": "context", "size": 272000}}],
+                    "context_over_200k": {"input": 0.2, "output": 0.75}})
 
 
 class PlanTests(unittest.TestCase):
@@ -61,6 +69,95 @@ class PlanTests(unittest.TestCase):
                        catalog(output=["image"]), catalog(output=["text", "audio"])]:
             self.assertFalse(make_plan([entry()], source, {})["changes"])
 
+    def test_explicit_context_threshold_wins_over_legacy_projection(self):
+        result = make_plan([entry({"AudioRatio": 3})], tiered_catalog(), {})
+        prices = result["changes"][0]["pricing"]
+        self.assertEqual(prices[BILLING_MODE], "tiered_expr")
+        self.assertEqual(prices[BILLING_EXPR],
+                         'v1:len <= 272000 ? tier("standard", p * 0.1 + c * 0.5 + cr * 0.01 + cc * 0.125)'
+                         ' : (tier("context_over_272000", p * 0.2 + c * 0.75 + cr * 0.02 + cc * 0.25))')
+        self.assertEqual(prices["ModelRatio"], 0.05)
+        self.assertEqual(prices["AudioRatio"], 3)
+        self.assertFalse(result["skipped"])
+
+    def test_multiple_tiers_are_sorted_and_legacy_threshold_is_supported(self):
+        source = catalog({"input": 1, "output": 2, "tiers": [
+            {"input": 5, "output": 6, "tier": {"size": 400000}},
+            {"input": 3, "output": 4, "tier": {"size": 200000}}]})
+        expression = make_plan([entry()], source, {})["changes"][0]["pricing"][BILLING_EXPR]
+        self.assertEqual(expression, 'v1:len <= 200000 ? tier("standard", p * 1.0 + c * 2.0) : ('
+                         'len <= 400000 ? tier("context_over_200000", p * 3.0 + c * 4.0) : ('
+                         'tier("context_over_400000", p * 5.0 + c * 6.0)))')
+        source = catalog({"input": 1, "output": 2, "context_over_200k": {"input": 3, "output": 4}})
+        prices = make_plan([entry()], source, {})["changes"][0]["pricing"]
+        self.assertIn('len <= 200000', prices[BILLING_EXPR])
+        self.assertIn('p * 3.0 + c * 4.0', prices[BILLING_EXPR])
+
+    def test_missing_cache_price_uses_ordinary_input_in_that_tier(self):
+        source = catalog({"input": 1, "output": 2, "cache_read": 0.1, "tiers": [
+            {"input": 3, "output": 4, "cache_write": 0, "tier": {"size": 100}}]})
+        prices = make_plan([entry()], source, {})["changes"][0]["pricing"]
+        self.assertIn('p * 1.0 + c * 2.0 + cr * 0.1 + cc * 1.0', prices[BILLING_EXPR])
+        self.assertIn('p * 3.0 + c * 4.0 + cr * 3.0 + cc * 0.0', prices[BILLING_EXPR])
+
+    def test_invalid_context_tiers_are_rejected(self):
+        good = {"input": 2, "output": 4, "tier": {"type": "context", "size": 100}}
+        invalid = [None, {}, [None], [{"input": 2, "output": 4}],
+                   [{**good, "output": None}], [{**good, "input": 0}],
+                   [{**good, "cache_read": -1}], [{**good, "reasoning": 5}],
+                   [good, copy.deepcopy(good)]]
+        invalid.extend([{**good, "tier": {"type": "context", "size": value}}]
+                       for value in [True, -1, 1.5, None, 2**53])
+        invalid.append([{**good, "tier": {"type": "output", "size": 100}}])
+        for tiers in invalid:
+            with self.subTest(tiers=tiers):
+                result = make_plan([entry()], catalog({"input": 1, "output": 2, "tiers": tiers}), {})
+                self.assertFalse(result["changes"])
+                self.assertEqual(len(result["skipped"]), 1)
+
+    def test_tiered_audio_and_distinct_reasoning_are_protected(self):
+        for update in [{"input_audio": 3}, {"output_audio": 3}, {"reasoning": 3}, {"other": {"input": 5}}]:
+            source = tiered_catalog()
+            source["openai"]["models"]["test-model"]["cost"].update(update)
+            self.assertFalse(make_plan([entry()], source, {})["changes"])
+
+    def test_managed_tiers_update_and_return_to_ratio_without_touching_manual_expressions(self):
+        prices = make_plan([entry()], tiered_catalog(), {})["changes"][0]["pricing"]
+        current = entry(prices)
+        current["effective"] = copy.deepcopy(prices)
+        owned = {"test-model": [prices[BILLING_EXPR]]}
+        self.assertFalse(make_plan([current], tiered_catalog(), {}, managed_expressions=owned)["changes"])
+        source = tiered_catalog()
+        source["openai"]["models"]["test-model"]["cost"]["tiers"][0]["output"] = 0.9
+        result = make_plan([current], source, {}, managed_expressions=owned)
+        self.assertIn('c * 0.9', result["changes"][0]["pricing"][BILLING_EXPR])
+        result = make_plan([current], catalog(), {}, managed_expressions=owned)
+        self.assertNotIn(BILLING_EXPR, result["changes"][0]["pricing"])
+        self.assertEqual(result["changes"][0]["pricing"][BILLING_MODE], "ratio")
+        self.assertFalse(make_plan([current], source, {})["changes"])
+        current["configured"][BILLING_EXPR] += ' * 2'
+        self.assertFalse(make_plan([current], source, {}, managed_expressions=owned)["changes"])
+
+    def test_redirects_accept_managed_tiered_target_but_protect_manual_target(self):
+        source = tiered_catalog()
+        prices = make_plan([entry()], source, {})["changes"][0]["pricing"]
+        references = {"test-model": entry(prices)}
+        routes = {"auto": [{"target": "test-model"}]}
+        self.assertFalse(make_plan([entry(name="auto")], source, {}, routes, references)["changes"])
+        result = make_plan([entry(name="auto")], source, {}, routes, references,
+                           {"test-model": [prices[BILLING_EXPR]]})
+        self.assertEqual(result["changes"][0]["pricing"], prices)
+        self.assertFalse(result["skipped"])
+
+    def test_tiered_candidates_must_agree_on_expression(self):
+        source = tiered_catalog()
+        source["anthropic"] = copy.deepcopy(source["openai"])
+        self.assertEqual(len(make_plan([entry()], source, {})["changes"]), 1)
+        source["anthropic"]["models"]["test-model"]["cost"]["tiers"][0]["tier"]["size"] = 200000
+        result = make_plan([entry()], source, {})
+        self.assertFalse(result["changes"])
+        self.assertIn("ambiguous", result["skipped"][0]["reason"])
+
     def test_expression_per_call_and_plugin_are_protected(self):
         for value in [{"ModelPrice": 0}, {"billing_setting.billing_mode": "tiered_expr"},
                       {"billing_setting.billing_expr": "p * 2"}, {"billing_setting.plugin_billing_expr": {"task": "1"}}]:
@@ -86,11 +183,13 @@ class PlanTests(unittest.TestCase):
 
     def test_free_suffix_sets_all_token_prices_to_zero(self):
         for name in ["deepseek-v4.1-flash-1017-free", "deepseek/deepseek-v4.1-flash-1017-free",
-                     "[ais][tag]unknown-free", "unknown-FREE"]:
+                     "[ais][tag]unknown-free", "unknown-FREE", "DeepSeek v4.1 Flash Free",
+                     "GPT 6 Luna Free", "  GPT\t6   Luna\tFree  "]:
             with self.subTest(name=name):
                 current = entry({"ModelRatio": 37.5, "CompletionRatio": 4, "CacheRatio": 1,
                                  "CreateCacheRatio": 1.25, "AudioRatio": 2}, name)
                 result = make_plan([current], catalog(), {})
+                self.assertEqual(result["changes"][0]["model_name"], name)
                 self.assertEqual(result["matched"][0]["source"], "rule/-free")
                 self.assertEqual(result["changes"][0]["pricing"], {"ModelRatio": 0, "CompletionRatio": 0,
                                  "CacheRatio": 0, "CreateCacheRatio": 0, "AudioRatio": 2})
@@ -133,10 +232,41 @@ class PlanTests(unittest.TestCase):
         result = make_plan([entry(name="provider/test-model")], source, {})
         self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 3)
 
+    def test_spaces_and_case_match_official_ids_without_renaming_models(self):
+        source = catalog()
+        source["openai"]["models"]["gpt-6-luna"] = {"id": "gpt-6-luna", "cost": {"input": 2, "output": 10}}
+        source["deepseek"] = {"models": {"deepseek-v4.1-flash": {
+            "id": "deepseek-v4.1-flash", "cost": {"input": 2, "output": 10}}}}
+        for name, provider, model in [("GPT 6 Luna", "openai", "gpt-6-luna"),
+                                      ("gPt-6-LuNa", "openai", "gpt-6-luna"),
+                                      ("DeepSeek\tv4.1  Flash", "deepseek", "deepseek-v4.1-flash"),
+                                      ("[tag]OPENAI/GPT 6 Luna", "openai", "gpt-6-luna")]:
+            with self.subTest(name=name):
+                result = make_plan([entry(name=name)], source, {})
+                self.assertEqual(result["changes"][0]["model_name"], name)
+                self.assertEqual(result["matched"][0]["source"], provider + "/" + model)
+
+    def test_full_id_precedence_is_preserved_with_normalization(self):
+        source = catalog()
+        source["openai"]["models"]["TEST MODEL"] = {"id": "TEST MODEL", "cost": {"input": 8, "output": 16}}
+        source["openai"]["models"]["provider/test-model"] = {
+            "id": "provider/test-model", "cost": {"input": 6, "output": 12}}
+        for name, expected in [("TEST MODEL", 4), ("Provider/Test Model", 3)]:
+            with self.subTest(name=name):
+                result = make_plan([entry(name=name)], source, {})
+                self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], expected)
+        result = make_plan([entry(name="auto")], source, {}, {"auto": [{"target": "TEST MODEL Free"}]})
+        self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 4)
+
+    def test_normalization_preserves_versions_and_nonfree_suffixes(self):
+        for name in ["Test Model Latest", "TEST MODEL 1017", "Test Model Free Preview", "Test Model-Freebie"]:
+            with self.subTest(name=name):
+                self.assertFalse(make_plan([entry(name=name)], catalog(), {})["changes"])
+
     def test_canonical_model_id_matches_qualified_bare_and_tagged_names(self):
         source = catalog()
         source["openai"]["models"]["test-model"]["canonical_model_id"] = "openai/release-1017"
-        for name in ["release-1017", "openai/release-1017", "[ais]provider/release-1017"]:
+        for name in ["release-1017", "openai/release-1017", "[ais]provider/release-1017", "OpenAI/Release 1017"]:
             with self.subTest(name=name):
                 result = make_plan([entry(name=name)], source, {})
                 self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 1)
@@ -294,6 +424,75 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 1)
         self.assertEqual(result["matched"][0]["selected_channel_id"], 2)
         self.assertIn("free redirect target", result["matched"][0]["targets"][0]["error"])
+
+    def test_free_base_fallback_waits_for_all_ordinary_channels(self):
+        source = catalog()
+        source["openai"]["models"]["expensive"] = {"id": "expensive", "cost": {"input": 6, "output": 12}}
+        routes = {"auto": [{"channel_id": 1, "priority": 20, "target": "Test Model Free"},
+                            {"channel_id": 2, "priority": 10, "target": "unknown"},
+                            {"channel_id": 3, "target": "Expensive"}]}
+        result = make_plan([entry(name="auto")], source, {}, routes)
+        self.assertEqual(result["matched"][0]["selected_channel_id"], 3)
+        self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 3)
+        self.assertNotIn("fallback", result["matched"][0])
+
+    def test_free_base_fallback_resolves_normalized_qualified_and_canonical_targets(self):
+        source = catalog()
+        source["openai"]["models"]["test-model"]["canonical_model_id"] = "openai/release-1017"
+        for target, lookup in [("Test Model Free", "Test Model"), ("TEST-MODEL-FREE", "TEST-MODEL"),
+                               ("[tag]Provider/Test Model Free", "[tag]Provider/Test Model"),
+                               ("[tag] OpenAI/Test Model Free", "[tag] OpenAI/Test Model"),
+                               ("OpenAI/Release 1017 Free", "OpenAI/Release 1017")]:
+            with self.subTest(target=target):
+                routes = {"auto": [{"channel_id": 1, "priority": 20, "target": "unknown"},
+                                    {"channel_id": 2, "priority": 10, "target": target}]}
+                references = {target: entry({"ModelRatio": 0, "CompletionRatio": 0}, target)}
+                result = make_plan([entry(name="auto")], source, {}, routes, references)
+                match = result["matched"][0]
+                self.assertEqual(match["selected_channel_id"], 2)
+                self.assertEqual(match["source"], "openai/test-model")
+                self.assertEqual(match["fallback"], "strip-free-suffix")
+                self.assertEqual(match["lookup_name"], lookup)
+                self.assertEqual(match["targets"][1]["target"], target)
+                self.assertNotIn("error", match["targets"][1])
+                self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 1)
+
+    def test_free_base_fallbacks_follow_priority_then_channel_id(self):
+        source = catalog()
+        source["openai"]["models"]["expensive"] = {"id": "expensive", "cost": {"input": 6, "output": 12}}
+        routes = {"auto": [{"channel_id": 1, "target": "Test Model Free"},
+                            {"channel_id": 3, "priority": 10, "target": "Test Model Free"},
+                            {"channel_id": 2, "priority": 10, "target": "Expensive Free"},
+                            {"channel_id": 4, "priority": 20, "target": "Unknown Free"}]}
+        result = make_plan([entry(name="auto")], source, {}, routes)
+        self.assertEqual(result["matched"][0]["selected_channel_id"], 2)
+        self.assertEqual(result["changes"][0]["pricing"]["ModelRatio"], 3)
+        self.assertEqual([detail["channel_id"] for detail in result["matched"][0]["targets"]
+                          if detail.get("selected")], [2])
+
+    def test_free_base_fallback_preserves_billing_and_catalog_protection(self):
+        routes = {"auto": [{"channel_id": 1, "target": "Test Model Free"}]}
+        for protected in ["Test Model Free", "test-model-free", "test-model"]:
+            for values in [{"ModelPrice": 1}, {"billing_setting.billing_mode": "tiered_expr"}]:
+                with self.subTest(protected=protected, values=values):
+                    result = make_plan([entry(name="auto")], catalog(), {}, routes,
+                                       {protected: entry(values, protected)})
+                    self.assertFalse(result["changes"])
+        for source in [catalog({"input": 0, "output": 0}),
+                       catalog({"input": 2, "output": 10, "tiers": [{"input": 4}]}),
+                       catalog(output=["image"])]:
+            self.assertFalse(make_plan([entry(name="auto")], source, {}, routes)["changes"])
+        self.assertFalse(make_plan([entry(name="auto")], catalog(), {},
+                                  {"auto": [{"target": "Test Model 1017 Free"}]})["changes"])
+
+    def test_free_base_failure_never_inherits_existing_prices_or_mapping_errors(self):
+        routes = {"auto": [{"channel_id": 1, "target": "Custom Free"},
+                            {"channel_id": 2, "target": "Test Model Free", "error": "invalid mapping"}]}
+        result = make_plan([entry(name="auto")], catalog(), {}, routes,
+                           {"custom": entry({"ModelRatio": 7}, "custom")})
+        self.assertFalse(result["changes"])
+        self.assertIn("models.dev", result["skipped"][0]["targets"][0]["error"])
+        self.assertEqual(result["skipped"][0]["targets"][1]["error"], "invalid mapping")
 
     def test_all_failed_free_or_unsupported_targets_leave_alias_unchanged(self):
         routes = {"auto": [{"target": "unknown"}, {"target": "custom-free"},
@@ -482,6 +681,82 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.patches, 1)
         self.assertNotIn("test-token", (self.state / "last_run.json").read_text())
 
+    def test_tiered_sync_registry_repricing_and_manual_edit_protection(self):
+        self.source = tiered_catalog()
+        self.assertEqual(self.syncer.run()["changed"], 1)
+        self.assertFalse((self.state / "managed_expressions.json").exists())
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 1)
+        expression = self.saved["configured"][BILLING_EXPR]
+        self.saved["effective"] = copy.deepcopy(self.saved["configured"])
+        self.assertEqual(json_read(self.state / "managed_expressions.json"), {"test-model": [expression]})
+        restarted = PricingSync(str(self.config), str(self.state), str(self.db))
+        self.assertEqual(restarted.run(apply=True)["updated"], 0)
+        self.source["openai"]["models"]["test-model"]["cost"]["tiers"][0]["output"] = 0.9
+        self.assertEqual(restarted.run(apply=True)["updated"], 1)
+        self.assertIn('c * 0.9', self.saved["configured"][BILLING_EXPR])
+        self.saved["effective"] = copy.deepcopy(self.saved["configured"])
+        self.assertEqual(restarted.run(apply=True)["updated"], 0)
+        self.saved["configured"][BILLING_EXPR] += ' * 2'
+        self.assertEqual(restarted.run(apply=True)["updated"], 0)
+        self.assertEqual(self.patches, 2)
+        self.assertIn("expression", json_read(self.state / "last_run.json")["skipped"][0]["reason"])
+
+    def test_tiered_alias_and_target_sync_together_idempotently(self):
+        self.redirected_alias()
+        self.source = tiered_catalog()
+        real = copy.deepcopy(self.source["openai"]["models"]["test-model"])
+        real["id"] = "official-real-model"
+        self.source["openai"]["models"][real["id"]] = real
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO abilities VALUES ('official-real-model', 1, 1)")
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 2)
+        self.assertEqual(self.saved["configured"][BILLING_EXPR],
+                         self.entries["official-real-model"]["configured"][BILLING_EXPR])
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 0)
+        self.assertEqual(self.patches, 1)
+
+    def test_tiered_journal_recovers_lost_patch_response(self):
+        self.source = tiered_catalog()
+        original = self.syncer.api
+
+        def lost_response(config, path, method="GET", data=None):
+            result = original(config, path, method, data)
+            if method == "PATCH":
+                raise SyncError("lost response")
+            return result
+
+        self.syncer.api = lost_response
+        with self.assertRaisesRegex(SyncError, "lost response"):
+            self.syncer.run(apply=True)
+        self.syncer.api = original
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 0)
+        self.assertEqual(self.patches, 1)
+        self.source["openai"]["models"]["test-model"]["cost"]["tiers"][0]["output"] = 0.9
+        self.syncer.api = lost_response
+        with self.assertRaisesRegex(SyncError, "lost response"):
+            self.syncer.run(apply=True)
+        self.syncer.api = original
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 0)
+        self.assertEqual(self.patches, 2)
+
+    def test_tiered_conflict_and_return_to_flat_pricing(self):
+        self.source = tiered_catalog()
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 1)
+        original = copy.deepcopy(self.saved)
+        self.source["openai"]["models"]["test-model"]["cost"]["tiers"][0]["output"] = 0.9
+        self.conflict = True
+        with self.assertRaisesRegex(SyncError, "409"):
+            self.syncer.run(apply=True)
+        self.assertEqual(self.saved, original)
+        self.conflict = False
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 1)
+        self.source = catalog()
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 1)
+        self.assertNotIn(BILLING_EXPR, self.saved["configured"])
+        self.assertEqual(self.saved["configured"][BILLING_MODE], "ratio")
+        self.assertEqual(json_read(self.state / "managed_expressions.json"), {})
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 0)
+
     def test_conflict_does_not_retry_or_overwrite(self):
         old = copy.deepcopy(self.saved)
         self.conflict = True
@@ -601,6 +876,40 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.syncer.run(apply=True)["updated"], 0)
         self.assertEqual(self.patches, 1)
         self.assertEqual({change["model_name"] for change in self.patch_changes}, {"test-model", "provider/custom-free"})
+
+    def test_spaced_free_model_and_redirect_base_fallback_apply_idempotently(self):
+        target = "Provider/Test Model Free"
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE channels SET model_mapping=?", (json.dumps({"test-model": target}),))
+            conn.execute("INSERT INTO abilities VALUES (?, 1, 1)", (target,))
+        free = entry({"ModelRatio": 37.5, "CompletionRatio": 4, "AudioRatio": 3}, target)
+        self.entries[target] = free
+        self.assertEqual(self.syncer.run()["changed"], 2)
+        self.assertEqual(self.patches, 0)
+        result = self.syncer.run(apply=True)
+        self.assertEqual(result["updated"], 2)
+        self.assertEqual(self.saved["configured"]["ModelRatio"], 1)
+        self.assertEqual(self.saved["configured"]["AudioRatio"], 3)
+        self.assertEqual(free["configured"], {"ModelRatio": 0, "CompletionRatio": 0,
+                                           "CacheRatio": 0, "CreateCacheRatio": 0, "AudioRatio": 3})
+        match = next(item for item in result["matched"] if item["model"] == "test-model")
+        self.assertEqual(match["selected_channel_id"], 1)
+        self.assertEqual(match["fallback"], "strip-free-suffix")
+        self.assertEqual(self.syncer.run(apply=True)["updated"], 0)
+        self.assertEqual(self.patches, 1)
+
+    def test_normalized_and_free_base_billing_references_are_fetched(self):
+        for target, protected in [("Provider/Test Model Free", "provider/test-model"),
+                                  ("Provider/Test Model Free", "test-model-free"),
+                                  ("Provider/Test Model", "provider/test-model")]:
+            with self.subTest(target=target, protected=protected):
+                with closing(sqlite3.connect(self.db)) as conn, conn:
+                    conn.execute("UPDATE channels SET model_mapping=?", (json.dumps({"test-model": target}),))
+                self.entries = {"test-model": self.saved, protected: entry({"ModelPrice": 1}, protected)}
+                result = self.syncer.run(apply=True)
+                self.assertEqual(result["updated"], 0)
+                self.assertEqual(self.patches, 0)
+                self.assertIn("per-call", result["skipped"][0]["reason"])
 
     def test_concurrent_target_price_edit_neither_overrides_nor_blocks_catalog_price(self):
         self.redirected_alias()

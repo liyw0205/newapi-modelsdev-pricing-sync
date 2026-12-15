@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import gzip
 import logging
 import math
 import os
@@ -21,7 +22,8 @@ DB_PATH = os.environ.get("DB_PATH", "/data/one-api.db")
 LISTEN_HOST = os.environ.get("LISTEN_HOST", "0.0.0.0")
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
 CACHE_LOCK = threading.Lock()
-CACHE: Dict[str, Any] = {"key": "", "expires_at": 0.0, "data": []}
+CACHE_READY = threading.Condition(CACHE_LOCK)
+CACHE: Dict[str, Any] = {"key": "", "expires_at": 0.0, "data": [], "building": False}
 
 LOG_TYPE_CONSUME = 2
 LOG_TYPE_ERROR = 5
@@ -133,6 +135,31 @@ def window_key_from_minutes(minutes: int) -> str:
     return "30d"
 
 
+WINDOW_PRESETS = {
+    "today": 0,
+    "24h": 24 * 60,
+    "7d": 7 * 24 * 60,
+    "30d": 30 * 24 * 60,
+}
+
+
+def normalize_window_override(value: Optional[str]) -> Optional[int]:
+    """Convert a public query value into one of the supported time windows."""
+    if value is None:
+        return None
+    raw = str(value).strip().lower()
+    if raw in WINDOW_PRESETS:
+        return WINDOW_PRESETS[raw]
+    # Also accept the numeric values emitted by the config endpoint.
+    try:
+        minutes = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("invalid time window") from None
+    if minutes in WINDOW_PRESETS.values():
+        return minutes
+    raise ValueError("invalid time window")
+
+
 def resolve_window(minutes: int, slot_secs: int) -> Dict[str, Any]:
     end = now_ts()
     key = window_key_from_minutes(minutes)
@@ -191,6 +218,54 @@ def parse_frt(other: str) -> float:
     except (TypeError, ValueError):
         return 0.0
     return value if value > 0 else 0.0
+
+
+def token_counts(prompt_tokens: Any, completion_tokens: Any, other: str) -> Tuple[int, int, int]:
+    """Return normalized input, output and cache token counts from a log row."""
+    try:
+        input_tokens = max(0, int(prompt_tokens or 0))
+    except (TypeError, ValueError):
+        input_tokens = 0
+    try:
+        output_tokens = max(0, int(completion_tokens or 0))
+    except (TypeError, ValueError):
+        output_tokens = 0
+
+    try:
+        data = json.loads(other or "{}")
+    except (TypeError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+
+    def number(*keys: str) -> int:
+        for key in keys:
+            try:
+                value = int(data.get(key) or 0)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
+        return 0
+
+    cache_read = number("cache_tokens", "cache_read_input_tokens")
+    cache_write = number("cache_write_tokens")
+    if cache_write <= 0:
+        cache_write = number("cache_creation_tokens")
+        if cache_write <= 0:
+            cache_write = number("cache_creation_tokens_5m") + number("cache_creation_tokens_1h")
+    cache = cache_read + cache_write
+
+    # NewAPI writes this normalized value when the upstream usage semantics are
+    # known. It prevents Claude's cache tokens from being omitted or counted twice.
+    normalized_input = number("input_tokens_total")
+    admin_info = data.get("admin_info")
+    billing_path = admin_info.get("usage_billing_path", "") if isinstance(admin_info, dict) else ""
+    if normalized_input > 0:
+        input_tokens = normalized_input
+    elif "anthropic" in str(billing_path).lower():
+        input_tokens += cache
+    return input_tokens, output_tokens, cache
 
 
 def output_speed(completion_tokens: int, use_time: int, is_stream: int, frt_ms: float) -> float:
@@ -363,7 +438,10 @@ def empty_status(group: str, model: str, window: Dict[str, Any], green: float, y
         "quota": 0,
         "avg_use_time": 0.0,
         "prompt_tokens": 0,
+        "input_tokens": 0,
         "completion_tokens": 0,
+        "cache_tokens": 0,
+        "total_tokens": 0,
         "recent_avg_first_response_time": 0.0,
         "recent_avg_output_token_speed": 0.0,
         "last_request_at": 0,
@@ -409,8 +487,15 @@ def add_log(
     if int(row["type"]) == LOG_TYPE_CONSUME:
         slot["success_count"] += 1
         item["success_count"] += 1
-        for field in ("quota", "prompt_tokens", "completion_tokens"):
-            item[field] += int(row[field] or 0)
+        item["quota"] += int(row["quota"] or 0)
+        input_tokens, output_tokens, cache_tokens = token_counts(
+            row["prompt_tokens"], row["completion_tokens"], row["other"]
+        )
+        item["prompt_tokens"] += input_tokens
+        item["input_tokens"] += input_tokens
+        item["completion_tokens"] += output_tokens
+        item["cache_tokens"] += cache_tokens
+        item["total_tokens"] += input_tokens + output_tokens
         item["_use_time_total"] = item.get("_use_time_total", 0) + int(row["use_time"] or 0)
     else:
         slot["error_count"] += 1
@@ -463,7 +548,8 @@ def finish_status(item: Dict[str, Any], recent: List[sqlite3.Row], green: float,
     )
 
 
-def build_statuses() -> List[Dict[str, Any]]:
+def build_statuses(window_override: Optional[str] = None) -> List[Dict[str, Any]]:
+    override_minutes = normalize_window_override(window_override)
     conn = connect_ro()
     try:
         options = option_map(conn)
@@ -472,7 +558,7 @@ def build_statuses() -> List[Dict[str, Any]]:
 
         green, yellow = thresholds(options)
         slot_mins = slot_minutes(options)
-        win_mins = window_minutes(options)
+        win_mins = window_minutes(options) if override_minutes is None else override_minutes
         window = resolve_window(win_mins, slot_mins * 60)
         hide = hide_threshold(options)
         keywords = ignored_error_keywords(options)
@@ -596,7 +682,8 @@ def build_statuses() -> List[Dict[str, Any]]:
     return out
 
 
-def get_cached_statuses() -> List[Dict[str, Any]]:
+def get_cached_statuses(window_override: Optional[str] = None) -> List[Dict[str, Any]]:
+    override_minutes = normalize_window_override(window_override)
     conn = connect_ro()
     try:
         options = option_map(conn)
@@ -604,9 +691,10 @@ def get_cached_statuses() -> List[Dict[str, Any]]:
         conn.close()
 
     green, yellow = thresholds(options)
+    effective_window = window_minutes(options) if override_minutes is None else override_minutes
     key = "|".join(
         [
-            window_key_from_minutes(window_minutes(options)),
+            window_key_from_minutes(effective_window),
             str(slot_minutes(options)),
             str(green),
             str(yellow),
@@ -616,17 +704,51 @@ def get_cached_statuses() -> List[Dict[str, Any]]:
         ]
     )
     ttl = refresh_seconds(options)
-    now = time.time()
-    with CACHE_LOCK:
-        if CACHE["key"] == key and CACHE["expires_at"] > now:
-            return list(CACHE["data"])
 
-    data = build_statuses()
-    with CACHE_LOCK:
-        CACHE["key"] = key
-        CACHE["expires_at"] = now + ttl
-        CACHE["data"] = list(data)
-    return data
+    def refresh() -> None:
+        try:
+            data = build_statuses(window_override) if window_override is not None else build_statuses()
+        except Exception:
+            with CACHE_READY:
+                CACHE["building"] = False
+                CACHE_READY.notify_all()
+            raise
+        with CACHE_READY:
+            CACHE["key"] = key
+            CACHE["expires_at"] = time.time() + ttl
+            CACHE["data"] = list(data)
+            CACHE["building"] = False
+            CACHE_READY.notify_all()
+
+    with CACHE_READY:
+        while True:
+            now = time.time()
+            if CACHE["key"] == key and CACHE["expires_at"] > now:
+                return list(CACHE["data"])
+            # Serve the last snapshot immediately while one request refreshes it.
+            if CACHE["key"] == key and CACHE["data"]:
+                if not CACHE["building"]:
+                    CACHE["building"] = True
+                    threading.Thread(target=refresh, name="model-status-refresh", daemon=True).start()
+                return list(CACHE["data"])
+            if not CACHE["building"]:
+                CACHE["building"] = True
+                break
+            CACHE_READY.wait(timeout=0.5)
+
+    try:
+        refresh()
+    except Exception:
+        raise
+    with CACHE_READY:
+        return list(CACHE["data"])
+
+
+def warm_status_cache() -> None:
+    try:
+        get_cached_statuses()
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("model-status").warning("initial cache warm failed: %s", type(exc).__name__)
 
 
 def build_config() -> Dict[str, Any]:
@@ -674,11 +796,18 @@ def build_config() -> Dict[str, Any]:
 
 def json_response(handler: BaseHTTPRequestHandler, code: int, payload: Dict[str, Any]) -> None:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    compressed = "gzip" in handler.headers.get("Accept-Encoding", "").lower() and len(body) >= 512
+    if compressed:
+        body = gzip.compress(body, compresslevel=5)
     handler.send_response(code)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
     handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Vary", "Accept-Encoding")
     handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+    if compressed:
+        handler.send_header("Content-Encoding", "gzip")
     handler.end_headers()
     handler.wfile.write(body)
 
@@ -717,7 +846,8 @@ class Handler(BaseHTTPRequestHandler):
                 "/enhancements/model-status/embed/status/all",
                 "/status/all",
             }:
-                data = get_cached_statuses()
+                values = parse_qs(parsed.query).get("window", [None])
+                data = get_cached_statuses(values[0])
                 return json_response(self, 200, {"success": True, "message": "", "data": data})
 
             if path in {"/healthz", "/health"}:
@@ -740,6 +870,7 @@ def main() -> None:
         syncer.start()
     except Exception as exc:
         logging.getLogger("pricing-sync").error("scheduler unavailable: %s", type(exc).__name__)
+    threading.Thread(target=warm_status_cache, name="model-status-warmup", daemon=True).start()
     print(f"model-status inject listening on {LISTEN_HOST}:{LISTEN_PORT}, db={DB_PATH}", flush=True)
     try:
         server.serve_forever()

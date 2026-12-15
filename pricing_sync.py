@@ -26,6 +26,8 @@ SHANGHAI = timezone(timedelta(hours=8), "Asia/Shanghai")
 PROVIDERS = ["openai", "anthropic", "google", "deepseek", "xai", "mistral",
              "cohere", "alibaba", "minimax", "moonshotai", "zai"]
 LOG = logging.getLogger("pricing-sync")
+BILLING_MODE = "billing_setting.billing_mode"
+BILLING_EXPR = "billing_setting.billing_expr"
 
 
 class SyncError(RuntimeError):
@@ -83,25 +85,82 @@ def number(value, field):
     return float(value)
 
 
-def token_prices(model):
-    cost = model.get("cost")
+def cost_values(cost):
     if not isinstance(cost, dict):
         raise SyncError("no token price")
     if any(isinstance(value, (dict, list)) and value for value in cost.values()):
-        raise SyncError("tiered source price (left unchanged)")
-    output_modalities = model.get("modalities", {}).get("output", ["text"])
-    if output_modalities != ["text"]:
-        raise SyncError("non-text output price")
+        raise SyncError("unsupported nested source price")
     incoming = number(cost.get("input"), "input cost")
     outgoing = number(cost.get("output"), "output cost")
     if incoming == 0:
         raise SyncError("zero input cost (left unchanged)")
     if "reasoning" in cost and number(cost["reasoning"], "reasoning cost") != outgoing:
         raise SyncError("separate reasoning price")
+    values = {"input": incoming, "output": outgoing}
+    for field in ("cache_read", "cache_write"):
+        if field in cost:
+            values[field] = number(cost[field], field)
+    return values
+
+
+def context_prices(cost):
+    raw_tiers = cost.get("tiers", [])
+    if not isinstance(raw_tiers, list):
+        raise SyncError("invalid context price tiers")
+    if not raw_tiers and cost.get("context_over_200k"):
+        legacy = cost["context_over_200k"]
+        if not isinstance(legacy, dict):
+            raise SyncError("invalid legacy context price")
+        raw_tiers = [{**legacy, "tier": {"type": "context", "size": 200000}}]
+    tiers, sizes = [], set()
+    for raw in raw_tiers:
+        if not isinstance(raw, dict) or not isinstance(raw.get("tier"), dict):
+            raise SyncError("missing context tier threshold")
+        tier = raw["tier"]
+        size = tier.get("size")
+        if (tier.get("type", "context") != "context" or isinstance(size, bool)
+                or not isinstance(size, int) or size < 0 or size > 2**53 - 1 or size in sizes):
+            raise SyncError("invalid or duplicate context tier threshold")
+        sizes.add(size)
+        tiers.append((size, {key: value for key, value in raw.items() if key != "tier"}))
+    return sorted(tiers)
+
+
+def token_prices(model):
+    cost = model.get("cost")
+    if not isinstance(cost, dict):
+        raise SyncError("no token price")
+    output_modalities = model.get("modalities", {}).get("output", ["text"])
+    if output_modalities != ["text"]:
+        raise SyncError("non-text output price")
+    tiers = context_prices(cost)
+    base = {key: value for key, value in cost.items() if key not in {"tiers", "context_over_200k"}}
+    values = cost_values(base)
+    incoming, outgoing = values["input"], values["output"]
     prices = {"ModelRatio": incoming / 2.0, "CompletionRatio": outgoing / incoming}
     for field, key in [("cache_read", "CacheRatio"), ("cache_write", "CreateCacheRatio")]:
-        if field in cost:
-            prices[key] = number(cost[field], field) / incoming
+        if field in values:
+            prices[key] = values[field] / incoming
+    if tiers:
+        levels = [(None, base, values)] + [(size, raw, cost_values(raw)) for size, raw in tiers]
+        if any("input_audio" in raw or "output_audio" in raw for _, raw, _ in levels):
+            raise SyncError("separate audio price in context tiers")
+        cache_fields = [field for field in ("cache_read", "cache_write")
+                        if any(field in level for _, _, level in levels)]
+        terms = [("p", "input"), ("c", "output")]
+        terms.extend((var, field) for var, field in [("cr", "cache_read"), ("cc", "cache_write")]
+                     if field in cache_fields)
+        branches = []
+        for size, _, level in levels:
+            # Referenced cache variables are excluded from p in every branch.
+            # Without an explicit cache price, bill those tokens as ordinary input.
+            total = " + ".join(var + " * " + repr(level.get(field, level["input"])) for var, field in terms)
+            label = "standard" if size is None else "context_over_" + str(size)
+            branches.append("tier(" + json.dumps(label) + ", " + total + ")")
+        expression = branches[-1]
+        for position in reversed(range(len(tiers))):
+            expression = "len <= " + str(tiers[position][0]) + " ? " + branches[position] + " : (" + expression + ")"
+        prices.update({BILLING_MODE: "tiered_expr", BILLING_EXPR: "v1:" + expression})
     return prices
 
 
@@ -132,13 +191,18 @@ def source_index(catalog, providers):
     return index, qualified, canonical_index
 
 
+def normalize_model_name(name):
+    return re.sub(r"\s+", "-", name.strip()).lower()
+
+
 def model_name_variants(name):
-    """Prefer exact IDs, then remove only leading tags and namespace segments."""
+    """Prefer full IDs, allowing lowercase/hyphens before stripping prefixes."""
     current = name.strip()
     variants = []
     while current:
-        if current not in variants:
-            variants.append(current)
+        for variant in (current, normalize_model_name(current)):
+            if variant not in variants:
+                variants.append(variant)
         untagged = re.sub(r"^(?:\[[^\[\]]*\])+\s*", "", current).strip()
         if untagged != current:
             current = untagged
@@ -150,7 +214,11 @@ def model_name_variants(name):
 
 
 def is_free_model(name):
-    return name.strip().lower().endswith("-free")
+    return normalize_model_name(name).endswith("-free")
+
+
+def free_base_model(name):
+    return re.sub(r"(?:-|\s+)free$", "", name.strip(), flags=re.IGNORECASE)
 
 
 def mapping_target(name, mapping):
@@ -193,23 +261,33 @@ def channel_routes(conn):
     return routes
 
 
-def check_ratio_billing(entry):
+def check_ratio_billing(entry, managed_expressions=None):
     old = entry.get("configured") or {}
     effective = entry.get("effective") or {}
     if not isinstance(old, dict) or not isinstance(effective, dict):
         raise SyncError("invalid existing pricing")
+    owned = (managed_expressions or {}).get(entry["model_name"], [])
+    managed = (old.get(BILLING_MODE) == "tiered_expr" and old.get(BILLING_EXPR) in owned)
     for values in (old, effective):
-        if ("ModelPrice" in values or "billing_setting.billing_expr" in values
-                or values.get("billing_setting.billing_mode", "ratio") != "ratio"
+        expression_billing = (BILLING_EXPR in values or values.get(BILLING_MODE, "ratio") != "ratio")
+        managed_values = (managed and values.get(BILLING_MODE) == "tiered_expr"
+                          and values.get(BILLING_EXPR) == old.get(BILLING_EXPR))
+        if ("ModelPrice" in values or (expression_billing and not managed_values)
                 or values.get("billing_setting.plugin_billing_expr")):
             raise SyncError("per-call or expression billing (left unchanged)")
     if entry.get("plugin_variants") or entry.get("usage_schema"):
         raise SyncError("task plugin pricing (left unchanged)")
 
 
+def same_value(left, right):
+    if (isinstance(left, (int, float)) and not isinstance(left, bool)
+            and isinstance(right, (int, float)) and not isinstance(right, bool)):
+        return math.isclose(left, right, rel_tol=1e-10, abs_tol=1e-12)
+    return type(left) is type(right) and left == right
+
+
 def same_prices(left, right):
-    return left.keys() == right.keys() and all(
-        math.isclose(value, right[key], rel_tol=1e-10, abs_tol=1e-12) for key, value in left.items())
+    return left.keys() == right.keys() and all(same_value(value, right[key]) for key, value in left.items())
 
 
 def catalog_price(name, index, qualified, canonical_index):
@@ -228,20 +306,25 @@ def catalog_price(name, index, qualified, canonical_index):
         if isinstance(canonical, str) and canonical:
             result["canonical_model_id"] = canonical
         return result
-    raise NoModelMatch("no models.dev model match after removing leading tags/namespaces")
+    raise NoModelMatch("no models.dev model match after normalizing spaces/case and removing leading tags/namespaces")
 
 
-def target_price(name, original, index, qualified, canonical_index, references):
-    # A redirected model with custom billing must not be converted to a flat alias price.
-    if name != original and name in references:
-        check_ratio_billing(references[name])
-    result = catalog_price(name, index, qualified, canonical_index)
+def target_price(name, original, index, qualified, canonical_index, references,
+                 free_fallback=False, managed_expressions=None):
+    # Preserve custom billing on redirected models; allow our own managed tiers.
+    lookup_name = free_base_model(name) if free_fallback else name
+    for variant in dict.fromkeys(model_name_variants(name) + model_name_variants(lookup_name)):
+        if variant != original and variant in references:
+            check_ratio_billing(references[variant], managed_expressions)
+    result = catalog_price(lookup_name, index, qualified, canonical_index)
     if result["model_id"] != original and result["model_id"] in references:
-        check_ratio_billing(references[result["model_id"]])
+        check_ratio_billing(references[result["model_id"]], managed_expressions)
+    if free_fallback:
+        result.update({"fallback": "strip-free-suffix", "lookup_name": lookup_name})
     return result
 
 
-def make_plan(entries, catalog, config, routes=None, references=None):
+def make_plan(entries, catalog, config, routes=None, references=None, managed_expressions=None):
     index, qualified, canonical_index = source_index(catalog, config.get("providers", PROVIDERS))
     aliases = config.get("aliases", {})
     excluded = set(config.get("exclude_models", []))
@@ -254,7 +337,7 @@ def make_plan(entries, catalog, config, routes=None, references=None):
         try:
             if name in excluded:
                 raise SyncError("excluded by configuration")
-            check_ratio_billing(entry)
+            check_ratio_billing(entry, managed_expressions)
             old = entry.get("configured") or {}
             selected_channel_id = None
             if is_free_model(name):
@@ -271,32 +354,44 @@ def make_plan(entries, catalog, config, routes=None, references=None):
                 resolution = None
                 candidates = sorted(routes.get(name) or [{"target": name}],
                                     key=lambda route: (-(route.get("priority") or 0), route.get("channel_id", 0)))
-                for route in candidates:
-                    detail = {key: value for key, value in route.items() if key != "active"}
-                    try:
+                details = [{key: value for key, value in route.items() if key != "active"}
+                           for route in candidates]
+                # Exhaust ordinary channel prices before considering any free target's base model.
+                for free_fallback in (False, True):
+                    if free_fallback and resolution is not None:
+                        break
+                    for route, detail in zip(candidates, details):
                         if route.get("error"):
-                            raise SyncError(route["error"])
-                        if is_free_model(route["target"]):
-                            raise SyncError("free redirect target excluded for non-free model")
-                        candidate = target_price(route["target"], name, index, qualified, canonical_index, references)
-                        detail.update(candidate)
-                        detail["selected"] = resolution is None
-                        if resolution is None:
-                            resolution = candidate
-                            selected_channel_id = route.get("channel_id")
-                    except SyncError as exc:
-                        detail["error"] = str(exc)
-                    details.append(detail)
+                            continue
+                        if is_free_model(route["target"]) != free_fallback:
+                            if not free_fallback:
+                                detail["error"] = "free redirect target deferred until all ordinary targets have no price"
+                            continue
+                        if free_fallback:
+                            detail.update({"fallback": "strip-free-suffix",
+                                           "lookup_name": free_base_model(route["target"])})
+                        try:
+                            candidate = target_price(route["target"], name, index, qualified,
+                                                     canonical_index, references, free_fallback, managed_expressions)
+                            detail.pop("error", None)
+                            detail.update(candidate)
+                            detail["selected"] = resolution is None
+                            if resolution is None:
+                                resolution = candidate
+                                selected_channel_id = route.get("channel_id")
+                        except SyncError as exc:
+                            detail["error"] = str(exc)
                 if resolution is None:
                     if len(details) == 1:
                         raise SyncError(details[0]["error"])
-                    raise SyncError("no channel target has a supported non-free models.dev price; model left unchanged")
+                    raise SyncError("no channel target has a supported models.dev price, including -free base fallback; model left unchanged")
             prices = resolution["prices"]
             draft = copy.deepcopy(old)
             draft.update(prices)
-            changed = any(key not in old or not isinstance(old[key], (int, float))
-                          or not math.isclose(old[key], value, rel_tol=1e-10, abs_tol=1e-12)
-                          for key, value in prices.items())
+            if BILLING_EXPR in old and BILLING_EXPR not in prices:
+                draft.pop(BILLING_EXPR)
+                draft[BILLING_MODE] = "ratio"
+            changed = not same_prices(old, draft)
             if changed:
                 version = entry.get("version")
                 if not isinstance(version, str) or not version:
@@ -306,6 +401,8 @@ def make_plan(entries, catalog, config, routes=None, references=None):
                      "prices": prices, "changed": changed, "targets": details}
             if selected_channel_id is not None:
                 match["selected_channel_id"] = selected_channel_id
+            if resolution.get("fallback"):
+                match.update({"fallback": resolution["fallback"], "lookup_name": resolution["lookup_name"]})
             matched.append(match)
         except SyncError as exc:
             skipped.append({"model": name, "reason": str(exc), "targets": details})
@@ -384,6 +481,14 @@ class PricingSync:
             entries.extend(returned)
         return entries
 
+    def managed_expressions(self):
+        value = json_read(self.state_dir / "managed_expressions.json", {})
+        if (not isinstance(value, dict) or any(not isinstance(name, str) or not isinstance(expressions, list)
+                or not expressions or any(not isinstance(expr, str) or not expr for expr in expressions)
+                for name, expressions in value.items())):
+            raise SyncError("invalid managed expression registry")
+        return value
+
     def run(self, apply=False):
         self.state_dir.mkdir(parents=True, exist_ok=True)
         with open(self.state_dir / "sync.lock", "a") as lock:
@@ -405,22 +510,42 @@ class PricingSync:
                 for name in names:
                     for route in routes.get(name, [{"target": name}]):
                         reference_names.update(model_name_variants(route["target"]))
+                        if is_free_model(route["target"]):
+                            reference_names.update(model_name_variants(free_base_model(route["target"])))
                 references = {entry["model_name"]: entry for entry in self.snapshot(config, sorted(reference_names))}
                 entries = [references[name] for name in names]
-                plan = make_plan(entries, catalog, config, routes, references)
+                managed = self.managed_expressions()
+                plan = make_plan(entries, catalog, config, routes, references, managed)
                 report.update({"models": len(entries), "matched": plan["matched"], "skipped": plan["skipped"],
                                "changed": len(plan["changes"]), "updated": 0})
                 if apply and plan["changes"]:
                     backup_name = "pricing-before-" + datetime.now(SHANGHAI).strftime("%Y%m%d-%H%M%S-%f") + ".json"
                     json_write(self.state_dir / "backups" / backup_name,
-                               {"entries": list(references.values()), "changes": plan["changes"]})
+                               {"entries": list(references.values()), "changes": plan["changes"],
+                                "managed_expressions": managed})
                     report["backup"] = "backups/" + backup_name
+                    # Journal both expressions before PATCH so a lost response or
+                    # process restart cannot strand successfully saved tiers.
+                    for change in plan["changes"]:
+                        name, expression = change["model_name"], change["pricing"].get(BILLING_EXPR)
+                        if expression:
+                            current = references[name]["configured"].get(BILLING_EXPR)
+                            previous_expr = [current] if current in managed.get(name, []) else []
+                            managed[name] = list(dict.fromkeys(previous_expr + [expression]))
+                    json_write(self.state_dir / "managed_expressions.json", managed)
                     self.api(config, "/api/option/model_pricing", "PATCH", {"changes": plan["changes"]})
                     report["updated"] = len(plan["changes"])
                     saved = {entry["model_name"]: entry for entry in
                              self.snapshot(config, [change["model_name"] for change in plan["changes"]])}
                     if any(saved[change["model_name"]]["configured"] != change["pricing"] for change in plan["changes"]):
                         raise SyncError("saved pricing verification failed; check backup before retrying")
+                    for change in plan["changes"]:
+                        name, expression = change["model_name"], change["pricing"].get(BILLING_EXPR)
+                        if expression:
+                            managed[name] = [expression]
+                        else:
+                            managed.pop(name, None)
+                    json_write(self.state_dir / "managed_expressions.json", managed)
                 report["status"] = "success"
                 if apply:
                     report["last_success_slot"] = schedule_slot(datetime.now(SHANGHAI)).date().isoformat()
