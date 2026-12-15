@@ -230,6 +230,50 @@ def should_ignore_error(content: str, other: str, keywords: List[str]) -> bool:
     return any(k in hay for k in keywords)
 
 
+def parse_model_mapping(raw: Any) -> Dict[str, str]:
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(key): str(target).strip()
+        for key, target in value.items()
+        if str(key).strip() and isinstance(target, str) and target.strip()
+    }
+
+
+def resolve_model_mapping(model: str, mapping: Dict[str, str]) -> Dict[str, Optional[str]]:
+    """Resolve NewAPI's per-channel mapping while preserving the complete chain."""
+    current = model.strip()
+    chain = [current]
+    visited = {current.casefold()}
+    while mapping:
+        target = mapping.get(current)
+        if target is None:
+            folded = current.casefold()
+            target = next((value for key, value in mapping.items() if key.casefold() == folded), None)
+        target = (target or "").strip()
+        if not target or target.casefold() == current.casefold():
+            break
+        if target.casefold() in visited:
+            return {
+                "key": "mapping-cycle:" + model.casefold(),
+                "mapping_label": "→".join(chain) + "→" + target + "（循环）",
+                "upstream_model": None,
+            }
+        chain.append(target)
+        visited.add(target.casefold())
+        current = target
+    if len(chain) == 1:
+        return {"key": "direct", "mapping_label": "直连", "upstream_model": None}
+    label = "→".join(chain)
+    return {"key": "chain:" + label.casefold(), "mapping_label": label, "upstream_model": current}
+
+
 def load_targets(conn: sqlite3.Connection, options: Dict[str, str]) -> List[Tuple[str, str]]:
     usable = opt_json(options, "UserUsableGroups", {})
     if not isinstance(usable, dict):
@@ -324,10 +368,36 @@ def empty_status(group: str, model: str, window: Dict[str, Any], green: float, y
         "recent_avg_output_token_speed": 0.0,
         "last_request_at": 0,
         "time_window_minutes": window["minutes"],
+        "_mappings": {},
     }
 
 
-def add_log(item: Dict[str, Any], row: sqlite3.Row, window: Dict[str, Any]) -> None:
+def ensure_mapping(item: Dict[str, Any], mapping: Dict[str, Optional[str]]) -> Dict[str, Any]:
+    mappings = item.setdefault("_mappings", {})
+    key = str(mapping["key"])
+    if key not in mappings:
+        mappings[key] = {
+            "mapping_label": mapping["mapping_label"],
+            "upstream_model": mapping["upstream_model"],
+            "total_requests": 0,
+            "success_count": 0,
+            "error_count": 0,
+        }
+    return mappings[key]
+
+
+def add_mapping_log(mapping: Dict[str, Any], row: sqlite3.Row) -> None:
+    mapping["total_requests"] += 1
+    if int(row["type"]) == LOG_TYPE_CONSUME:
+        mapping["success_count"] += 1
+    else:
+        mapping["error_count"] += 1
+
+
+def add_log(
+    item: Dict[str, Any], row: sqlite3.Row, window: Dict[str, Any],
+    mapping: Dict[str, Optional[str]],
+) -> None:
     created = int(row["created_at"] or 0)
     slot_index = int((created - window["start"]) // window["slot_seconds"])
     slot_index = min(max(0, slot_index), len(item["slot_data"]) - 1)
@@ -335,6 +405,7 @@ def add_log(item: Dict[str, Any], row: sqlite3.Row, window: Dict[str, Any]) -> N
     slot["total_requests"] += 1
     item["total_requests"] += 1
     item["last_request_at"] = max(item["last_request_at"], created)
+    add_mapping_log(ensure_mapping(item, mapping), row)
     if int(row["type"]) == LOG_TYPE_CONSUME:
         slot["success_count"] += 1
         item["success_count"] += 1
@@ -379,6 +450,17 @@ def finish_status(item: Dict[str, Any], recent: List[sqlite3.Row], green: float,
     if speeds:
         item["recent_avg_output_token_speed"] = sum(speeds) / len(speeds)
     item.pop("_use_time_total", None)
+    mapping_rows = []
+    for mapping in item.pop("_mappings", {}).values():
+        mapping_total = int(mapping["total_requests"])
+        mapping_success = int(mapping["success_count"])
+        mapping["success_rate"] = rounded_percent(mapping_success / mapping_total * 100.0) if mapping_total else 100.0
+        mapping["current_status"] = status_color(mapping["success_rate"], mapping_total, green, yellow)
+        mapping_rows.append(mapping)
+    item["mappings"] = sorted(
+        mapping_rows,
+        key=lambda value: (-int(value["total_requests"]), str(value["mapping_label"]).casefold()),
+    )
 
 
 def build_statuses() -> List[Dict[str, Any]]:
@@ -399,6 +481,10 @@ def build_statuses() -> List[Dict[str, Any]]:
         channel_names = {
             int(row["id"]): str(row["name"] or f"渠道 #{row['id']}")
             for row in conn.execute("SELECT id, name FROM channels")
+        }
+        channel_mappings = {
+            int(row["id"]): parse_model_mapping(row["model_mapping"])
+            for row in conn.execute("SELECT id, model_mapping FROM channels")
         }
         channel_targets = conn.execute(
             """
@@ -444,6 +530,9 @@ def build_statuses() -> List[Dict[str, Any]]:
 
     channels: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
 
+    def model_mapping(group: str, model: str, channel_id: int) -> Dict[str, Optional[str]]:
+        return resolve_model_mapping(model, channel_mappings.get(channel_id, {}))
+
     def channel_status(group: str, model: str, channel_id: int) -> Dict[str, Any]:
         key = (group, model, channel_id)
         if key not in channels:
@@ -453,6 +542,9 @@ def build_statuses() -> List[Dict[str, Any]]:
                 channel_id, f"已删除渠道 #{channel_id}" if channel_id else "未知渠道"
             )
             channels[key] = item
+            mapping = model_mapping(group, model, channel_id)
+            ensure_mapping(item, mapping)
+            ensure_mapping(bucket[(group, model)], mapping)
         return channels[key]
 
     for row in channel_targets:
@@ -471,8 +563,10 @@ def build_statuses() -> List[Dict[str, Any]]:
         if log_type == LOG_TYPE_ERROR and should_ignore_error(row["content"], row["other"], keywords):
             continue
 
-        add_log(bucket[key], row, window)
-        add_log(channel_status(group, model, int(row["channel_id"] or 0)), row, window)
+        channel_id = int(row["channel_id"] or 0)
+        mapping = model_mapping(group, model, channel_id)
+        add_log(bucket[key], row, window, mapping)
+        add_log(channel_status(group, model, channel_id), row, window, mapping)
 
     recent_acc: Dict[Tuple[str, str], List[sqlite3.Row]] = defaultdict(list)
     recent_channels: Dict[Tuple[str, str, int], List[sqlite3.Row]] = defaultdict(list)

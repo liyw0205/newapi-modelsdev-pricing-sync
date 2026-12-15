@@ -12,7 +12,7 @@ class ChannelStatusTests(unittest.TestCase):
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript('''
             CREATE TABLE options (key TEXT, value TEXT);
-            CREATE TABLE channels (id INTEGER, name TEXT, status INTEGER);
+            CREATE TABLE channels (id INTEGER, name TEXT, status INTEGER, model_mapping TEXT);
             CREATE TABLE abilities ("group" TEXT, model TEXT, channel_id INTEGER, enabled INTEGER);
             CREATE TABLE logs (
                 id INTEGER PRIMARY KEY, model_name TEXT, "group" TEXT, channel_id INTEGER,
@@ -20,7 +20,9 @@ class ChannelStatusTests(unittest.TestCase):
                 completion_tokens INTEGER, use_time INTEGER, is_stream INTEGER,
                 content TEXT, other TEXT
             );
-            INSERT INTO channels VALUES (1, 'Alpha', 1), (2, 'Beta', 1), (3, 'Idle', 1), (4, 'Off', 2);
+            INSERT INTO channels VALUES
+                (1, 'Alpha', 1, '{"test-model":"upstream-test"}'),
+                (2, 'Beta', 1, '{}'), (3, 'Idle', 1, '{}'), (4, 'Off', 2, '{}');
             INSERT INTO abilities VALUES
                 ('default', 'test-model', 1, 1), ('default', 'test-model', 2, 1),
                 ('default', 'test-model', 3, 1), ('default', 'test-model', 4, 0),
@@ -92,6 +94,12 @@ class ChannelStatusTests(unittest.TestCase):
         self.assertEqual(vip["channels"][0]["total_requests"], 3)
         self.assertEqual(channels[1]["recent_avg_first_response_time"], 1000)
         self.assertEqual(channels[2]["recent_avg_first_response_time"], 3000)
+        self.assertEqual(
+            {mapping["mapping_label"]: mapping["total_requests"] for mapping in item["mappings"]},
+            {"test-model→upstream-test": 2, "直连": 3},
+        )
+        self.assertEqual(channels[1]["mappings"][0]["mapping_label"], "test-model→upstream-test")
+        self.assertEqual(channels[1]["mappings"][0]["error_count"], 1)
 
     def test_recent_metrics_take_ten_per_channel(self):
         for i in range(12):

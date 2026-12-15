@@ -311,6 +311,21 @@
     font-weight: 600;
   }
 
+  .ms-mapping {
+    display: flex;
+    gap: 8px;
+    margin-top: 12px;
+    color: var(--ms-muted);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+
+  .ms-mapping-label {
+    flex: 0 0 auto;
+    color: var(--ms-text);
+    font-weight: 600;
+  }
+
   .ms-timeline {
     margin-top: 14px;
   }
@@ -576,6 +591,15 @@
     return part(start) + " - " + part(end);
   }
 
+  function mappingSummary(mappings) {
+    var rows = Array.isArray(mappings) ? mappings : [];
+    if (!rows.length) return "直连";
+    return rows.map(function (mapping) {
+      return escapeHtml(mapping.mapping_label || "直连") + " · " +
+        formatNumber(mapping.total_requests || 0) + " 次";
+    }).join("，");
+  }
+
   function statusMeta(status) {
     var key = status || "green";
     if (key === "yellow") return { key: "yellow", label: "警告" };
@@ -790,6 +814,9 @@
             formatNumber(status.error_count || 0) +
           "</div></div>" +
         "</div>" +
+        '<div class="ms-mapping"><span class="ms-mapping-label">映射</span><span>' +
+          mappingSummary(status.mappings) +
+        "</span></div>" +
         renderTimeline(status) +
         '<div class="ms-latency">' +
           "<div>近期平均首字延迟：" + formatRecentFirstResponseTime(status.recent_avg_first_response_time) + "</div>" +
@@ -807,7 +834,8 @@
     els.detailsTitle.textContent = state.detail[1] + " · 渠道详情";
     var channels = item && Array.isArray(item.channels) ? item.channels : [];
     els.detailsSummary.textContent = "分组：" + state.detail[0] + " · " +
-      channels.length + " 个渠道 · " + formatNumber(item && item.total_requests) + " 总请求";
+      channels.length + " 个渠道 · " + formatNumber(item && item.total_requests) + " 总请求 · " +
+      ((item && item.mappings) || []).length + " 种映射";
     els.detailsGrid.innerHTML = channels.length ? channels.map(function (channel) {
       return renderCard(channel, true);
     }).join("") : '<div class="ms-empty">暂无渠道状态数据</div>';
