@@ -12,6 +12,7 @@ from pathlib import Path
 START = "# BEGIN newapi-model-status-nav managed injection"
 END = "# END newapi-model-status-nav managed injection"
 SCRIPT_TAG = '<script defer src="/api/enhancements/model-status/nav.js"></script>'
+REPLACE_TAG = 'id="root" translate="no" class="notranslate"></div>'
 
 
 def block_end(content: str, opening_brace: int) -> int:
@@ -57,13 +58,7 @@ def inject_block(indent: str) -> str:
         inner + 'proxy_set_header Accept-Encoding "";',
         inner + "sub_filter_once on;",
         inner + "sub_filter_types text/html;",
-        inner + f"sub_filter '</body>' '{SCRIPT_TAG}</body>';",
-        inner + "gzip on;",
-        inner + "gzip_vary on;",
-        inner + "gzip_proxied any;",
-        inner + "gzip_min_length 1024;",
-        inner + "gzip_comp_level 1;",
-        inner + "gzip_types text/css application/javascript application/json;",
+        inner + f"sub_filter '{REPLACE_TAG}' '{REPLACE_TAG}{SCRIPT_TAG}';",
         inner + END,
     ])
 

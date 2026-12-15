@@ -518,6 +518,17 @@ apply_inject_if_needed() {
     need_runtime=1
   fi
 
+  if [ "$need_runtime" -eq 1 ]; then
+    local ready_attempt
+    for ((ready_attempt = 1; ready_attempt <= 30; ready_attempt++)); do
+      if model_status_ready; then
+        break
+      fi
+      sleep 1
+    done
+    model_status_ready || die "model-status 接口注入后仍不可用，请检查 new-api-model-status / new-api-proxy 日志"
+  fi
+
   if about_injected; then
     echo "检测到 About 页已注入，跳过 About 写入。"
   else
@@ -525,19 +536,7 @@ apply_inject_if_needed() {
   fi
 
   if [ "$need_runtime" -eq 1 ]; then
-    # wait ready
-    local i
-    for ((i = 1; i <= 30; i++)); do
-      if model_status_ready; then
-        break
-      fi
-      sleep 1
-    done
-    if model_status_ready; then
-      echo "model-status 接口注入完成。"
-    else
-      die "model-status 接口注入后仍不可用，请检查 new-api-model-status / new-api-proxy 日志"
-    fi
+    echo "model-status 接口注入完成。"
   fi
 
   if ! model_status_nav_injected; then

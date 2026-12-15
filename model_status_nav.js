@@ -53,6 +53,7 @@
     const item = sourceItem.cloneNode(true);
     const link = item.matches("a[href]") ? item : item.querySelector("a[href]");
     if (!link) return null;
+    item.querySelectorAll("[id]").forEach((element) => element.removeAttribute("id"));
 
     item.id = entryId;
     link.id = linkId;
@@ -61,7 +62,8 @@
     link.removeAttribute("aria-current");
     link.removeAttribute("data-active");
 
-    for (const element of [item, link]) {
+    for (const element of [item, ...item.querySelectorAll("*")]) {
+      element.removeAttribute("aria-current");
       for (const className of Array.from(element.classList)) {
         if (/active|selected|current/i.test(className)) element.classList.remove(className);
       }
@@ -86,6 +88,8 @@
 
   const updateViewerPosition = () => {
     if (!viewer) return;
+    const menu = findMenu();
+    if (menu) activeMenuRoot = menu.root;
     const compact = window.innerWidth < 720;
     const rect = activeMenuRoot?.getBoundingClientRect();
     viewer.style.left = compact ? "0px" : `${Math.max(0, Math.round(rect?.right || 0))}px`;
@@ -199,7 +203,10 @@
   `;
   document.head.appendChild(style);
 
-  const observer = new MutationObserver(() => install());
+  const observer = new MutationObserver(() => {
+    install();
+    updateViewerPosition();
+  });
   const start = () => {
     install();
     observer.observe(document.body, { childList: true, subtree: true });
