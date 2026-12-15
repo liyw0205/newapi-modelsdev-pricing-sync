@@ -13,6 +13,7 @@ import threading
 import time
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
@@ -27,6 +28,7 @@ CACHE: Dict[str, Any] = {"key": "", "expires_at": 0.0, "data": [], "building": F
 
 LOG_TYPE_CONSUME = 2
 LOG_TYPE_ERROR = 5
+NAV_SCRIPT = Path(__file__).with_name("model_status_nav.js")
 
 
 def now_ts() -> int:
@@ -812,6 +814,20 @@ def json_response(handler: BaseHTTPRequestHandler, code: int, payload: Dict[str,
     handler.wfile.write(body)
 
 
+def javascript_response(handler: BaseHTTPRequestHandler) -> None:
+    try:
+        body = NAV_SCRIPT.read_bytes()
+    except OSError:
+        return json_response(handler, 500, {"success": False, "message": "navigation script unavailable"})
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/javascript; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "newapi-model-status/1.0"
 
@@ -833,6 +849,13 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
 
         try:
+            if path in {
+                "/api/enhancements/model-status/nav.js",
+                "/enhancements/model-status/nav.js",
+                "/nav.js",
+            }:
+                return javascript_response(self)
+
             if path in {
                 "/api/enhancements/model-status/embed/config",
                 "/enhancements/model-status/embed/config",

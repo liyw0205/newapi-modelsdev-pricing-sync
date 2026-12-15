@@ -21,12 +21,13 @@ os.chmod(sys.argv[1], 0o600)
 print("SQLite backup complete")
 PY
 
-for name in pricing_sync.py configure_pricing_sync.py model_status_server.py about.html; do
+for name in pricing_sync.py configure_pricing_sync.py model_status_server.py model_status_nav.js nginx_nav_patch.py about.html; do
   install -m 644 "$SOURCE/$name" "$TARGET/$name"
 done
 install -m 755 "$SOURCE/newapi.sh" /root/newapi.sh
 bash -n /root/newapi.sh
 python3 -m py_compile "$TARGET/pricing_sync.py" "$TARGET/configure_pricing_sync.py" "$TARGET/model_status_server.py"
+python3 -m py_compile "$TARGET/nginx_nav_patch.py"
 python3 "$TARGET/build_model_status_page.py" "$TARGET/about.html" "$TARGET/model-status.html"
 /root/newapi.sh deploy
 /root/newapi.sh pricing setup

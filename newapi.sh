@@ -16,6 +16,8 @@ INJECT_SERVER_FILE="$INJECT_DIR/model_status_server.py"
 INJECT_NGINX_FILE="$INJECT_DIR/nginx.conf"
 INJECT_ABOUT_FILE="$INJECT_DIR/about.html"
 INJECT_PAGE_FILE="$INJECT_DIR/model-status.html"
+INJECT_NAV_FILE="$INJECT_DIR/model_status_nav.js"
+INJECT_NAV_PATCHER="$INJECT_DIR/nginx_nav_patch.py"
 PRICING_FILE="$INJECT_DIR/pricing_sync.py"
 PRICING_CONFIG="$INJECT_DIR/pricing_config.json"
 PRICING_CONFIGURATOR="$INJECT_DIR/configure_pricing_sync.py"
@@ -137,6 +139,8 @@ ensure_inject_assets() {
   [ -f "$INJECT_SERVER_FILE" ] || die "missing inject server: $INJECT_SERVER_FILE"
   [ -f "$INJECT_NGINX_FILE" ] || die "missing inject nginx conf: $INJECT_NGINX_FILE"
   [ -f "$INJECT_ABOUT_FILE" ] || die "missing inject about html: $INJECT_ABOUT_FILE"
+  [ -f "$INJECT_NAV_FILE" ] || die "missing model-status sidebar script: $INJECT_NAV_FILE"
+  [ -f "$INJECT_NAV_PATCHER" ] || die "missing Nginx sidebar patcher: $INJECT_NAV_PATCHER"
   [ -f "$PRICING_FILE" ] || die "missing pricing sync module: $PRICING_FILE"
   [ -f "$PRICING_CONFIGURATOR" ] || die "missing pricing configurator: $PRICING_CONFIGURATOR"
   if [ ! -f "$PRICING_CONFIG" ]; then
@@ -169,6 +173,16 @@ model_status_ready() {
   body="$(curl -fsS --max-time 5 "$API_BASE_URL/api/enhancements/model-status/embed/config" 2>/dev/null || true)"
   [ -n "$body" ] || return 1
   printf '%s' "$body" | grep -q '"success"[[:space:]]*:[[:space:]]*true'
+}
+
+model_status_nav_ready() {
+  local body
+  body="$(curl -fsS --max-time 5 "$API_BASE_URL/api/enhancements/model-status/nav.js" 2>/dev/null || true)"
+  printf '%s' "$body" | grep -q 'newapi-model-status-menu-entry'
+}
+
+model_status_nav_injected() {
+  [ -f "$INJECT_NGINX_FILE" ] && grep -q 'newapi-model-status-nav managed injection' "$INJECT_NGINX_FILE"
 }
 
 about_injected() {
@@ -311,7 +325,7 @@ start_inject_sidecar() {
 
   db_mount="$NEWAPI_DIR/data"
   [ -f "$db_mount/one-api.db" ] || die "数据库不存在: $db_mount/one-api.db"
-  revision="$(sha256sum "$INJECT_SERVER_FILE" "$PRICING_FILE" | sha256sum | awk '{print $1}')"
+  revision="$(sha256sum "$INJECT_SERVER_FILE" "$PRICING_FILE" "$INJECT_NAV_FILE" | sha256sum | awk '{print $1}')"
   current_revision="$(docker inspect "$INJECT_MS_NAME" --format '{{ index .Config.Labels "newapi.inject.revision" }}' 2>/dev/null || true)"
 
   # Official app stays internal; proxy owns public 5999.
@@ -388,6 +402,17 @@ start_inject_sidecar() {
       -v "$INJECT_PAGE_FILE:/usr/share/nginx/html/model-status.html:ro" \
       nginx:1.27-alpine >/dev/null
   fi
+
+  python3 "$INJECT_NAV_PATCHER" install "$INJECT_NGINX_FILE"
+  if container_running "$INJECT_PROXY_NAME"; then
+    if ! docker exec "$INJECT_PROXY_NAME" nginx -t; then
+      python3 "$INJECT_NAV_PATCHER" remove "$INJECT_NGINX_FILE"
+      docker exec "$INJECT_PROXY_NAME" nginx -t >/dev/null 2>&1 || true
+      docker exec "$INJECT_PROXY_NAME" nginx -s reload >/dev/null 2>&1 || true
+      die "Nginx rejected the NewAPI sidebar injection; managed directives were removed"
+    fi
+    docker exec "$INJECT_PROXY_NAME" nginx -s reload
+  fi
 }
 
 ensure_compose_for_inject_mode() {
@@ -461,6 +486,13 @@ COMPOSE
 }
 
 remove_inject_runtime() {
+  if [ -f "$INJECT_NGINX_FILE" ] && [ -f "$INJECT_NAV_PATCHER" ]; then
+    python3 "$INJECT_NAV_PATCHER" remove "$INJECT_NGINX_FILE"
+    if container_running "$INJECT_PROXY_NAME"; then
+      docker exec "$INJECT_PROXY_NAME" nginx -t
+      docker exec "$INJECT_PROXY_NAME" nginx -s reload
+    fi
+  fi
   stop_inject_containers
   ensure_compose_for_inject_mode "0"
   # bring official back with public port
@@ -508,13 +540,27 @@ apply_inject_if_needed() {
     fi
   fi
 
+  if ! model_status_nav_injected; then
+    die "NewAPI Nginx 配置中没有模型状态侧栏注入，请检查 $INJECT_NGINX_FILE"
+  fi
+  if ! model_status_nav_ready; then
+    local nav_attempt
+    for ((nav_attempt = 1; nav_attempt <= 30; nav_attempt++)); do
+      if model_status_nav_ready; then
+        break
+      fi
+      sleep 1
+    done
+    model_status_nav_ready || die "模型状态侧栏脚本不可用，请检查 new-api-model-status / new-api-proxy 日志"
+  fi
+
   if [ "$need_about" -eq 1 ]; then
     inject_about_html
   fi
 }
 
 inject_status() {
-  local enabled_txt runtime_txt api_txt about_txt
+  local enabled_txt runtime_txt api_txt nav_txt about_txt
   if inject_enabled; then
     enabled_txt="enabled"
   else
@@ -533,6 +579,12 @@ inject_status() {
     api_txt="missing"
   fi
 
+  if model_status_nav_injected && model_status_nav_ready; then
+    nav_txt="ready"
+  else
+    nav_txt="missing"
+  fi
+
   if about_injected; then
     about_txt="injected"
   else
@@ -542,6 +594,7 @@ inject_status() {
   echo "inject switch : $enabled_txt"
   echo "inject runtime: $runtime_txt"
   echo "model-status  : $api_txt"
+  echo "sidebar menu : $nav_txt"
   echo "about html    : $about_txt"
   echo "endpoint      : $API_BASE_URL/api/enhancements/model-status/embed/config"
   docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' | awk 'NR==1 || $1 ~ /^(new-api|new-api-proxy|new-api-model-status)$/'
