@@ -24,7 +24,12 @@ LISTEN_HOST = os.environ.get("LISTEN_HOST", "0.0.0.0")
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
 CACHE_LOCK = threading.Lock()
 CACHE_READY = threading.Condition(CACHE_LOCK)
-CACHE: Dict[str, Any] = {"key": "", "expires_at": 0.0, "data": [], "building": False}
+CACHE: Dict[str, Any] = {"key": "", "expires_at": 0.0, "data": [], "building": False, "snapshots": {}}
+OPTIONS_CACHE_LOCK = threading.Lock()
+OPTIONS_CACHE_READY = threading.Condition(OPTIONS_CACHE_LOCK)
+OPTIONS_CACHE_REFRESH_LOCK = threading.Lock()
+OPTIONS_CACHE: Dict[str, Any] = {"expires_at": 0.0, "retry_after": 0.0, "data": None, "building": False}
+STATUS_REFRESH_SECONDS = 30 * 60
 
 LOG_TYPE_CONSUME = 2
 LOG_TYPE_ERROR = 5
@@ -49,6 +54,78 @@ def connect_ro() -> sqlite3.Connection:
 def option_map(conn: sqlite3.Connection) -> Dict[str, str]:
     rows = conn.execute("SELECT key, value FROM options").fetchall()
     return {str(r["key"]): str(r["value"] or "") for r in rows}
+
+
+def read_runtime_options() -> Dict[str, str]:
+    conn = connect_ro()
+    try:
+        return option_map(conn)
+    finally:
+        conn.close()
+
+
+def refresh_runtime_options() -> Dict[str, str]:
+    with OPTIONS_CACHE_REFRESH_LOCK:
+        with OPTIONS_CACHE_READY:
+            cached = OPTIONS_CACHE.get("data")
+            if isinstance(cached, dict) and OPTIONS_CACHE["expires_at"] > time.time():
+                return dict(cached)
+        try:
+            data = read_runtime_options()
+        except Exception:
+            with OPTIONS_CACHE_READY:
+                OPTIONS_CACHE.update(building=False, retry_after=time.time() + STATUS_REFRESH_SECONDS)
+                OPTIONS_CACHE_READY.notify_all()
+            raise
+        with OPTIONS_CACHE_READY:
+            OPTIONS_CACHE.update(data=dict(data), expires_at=time.time() + STATUS_REFRESH_SECONDS,
+                                 retry_after=0.0, building=False)
+            OPTIONS_CACHE_READY.notify_all()
+        return data
+
+
+def runtime_options() -> Dict[str, str]:
+    """Serve cached options; refresh expired values without delaying requests."""
+    with OPTIONS_CACHE_READY:
+        cached = OPTIONS_CACHE.get("data")
+        if isinstance(cached, dict) and OPTIONS_CACHE["expires_at"] > time.time():
+            return dict(cached)
+        stale = dict(cached) if isinstance(cached, dict) else None
+        if stale is None and OPTIONS_CACHE.get("retry_after", 0.0) > time.time():
+            raise RuntimeError("model-status options are temporarily unavailable")
+        if OPTIONS_CACHE["building"]:
+            if stale is not None:
+                return stale
+            OPTIONS_CACHE_READY.wait_for(lambda: isinstance(OPTIONS_CACHE.get("data"), dict), timeout=30)
+            cached = OPTIONS_CACHE.get("data")
+            if isinstance(cached, dict):
+                return dict(cached)
+            raise RuntimeError("model-status options are unavailable")
+        OPTIONS_CACHE["building"] = True
+
+    if stale is not None:
+        def refresh_stale() -> None:
+            try:
+                refresh_runtime_options()
+            except Exception as exc:  # noqa: BLE001
+                with OPTIONS_CACHE_READY:
+                    OPTIONS_CACHE["building"] = False
+                    OPTIONS_CACHE["retry_after"] = time.time() + STATUS_REFRESH_SECONDS
+                    OPTIONS_CACHE_READY.notify_all()
+                logging.getLogger("model-status").warning("options refresh failed: %s", type(exc).__name__)
+
+        threading.Thread(target=refresh_stale, name="model-status-options-refresh", daemon=True).start()
+        return stale
+    try:
+        refresh_runtime_options()
+    except Exception:
+        with OPTIONS_CACHE_READY:
+            OPTIONS_CACHE["building"] = False
+            OPTIONS_CACHE["retry_after"] = time.time() + STATUS_REFRESH_SECONDS
+            OPTIONS_CACHE_READY.notify_all()
+        raise
+    with OPTIONS_CACHE_READY:
+        return dict(OPTIONS_CACHE["data"] or {})
 
 
 def opt_bool(options: Dict[str, str], key: str, default: bool = False) -> bool:
@@ -112,10 +189,8 @@ def slot_minutes(options: Dict[str, str]) -> int:
 
 
 def refresh_seconds(options: Dict[str, str]) -> int:
-    seconds = opt_int(options, "enhancement_setting.model_status_refresh_seconds", 1800)
-    if seconds < 1800:
-        seconds = 1800
-    return min(24 * 60 * 60, seconds)
+    # Status snapshots are intentionally refreshed on a fixed 30-minute cadence.
+    return STATUS_REFRESH_SECONDS
 
 
 def hide_threshold(options: Dict[str, str]) -> int:
@@ -554,7 +629,7 @@ def build_statuses(window_override: Optional[str] = None) -> List[Dict[str, Any]
     override_minutes = normalize_window_override(window_override)
     conn = connect_ro()
     try:
-        options = option_map(conn)
+        options = runtime_options()
         if not opt_bool(options, "enhancement_setting.public_embed_enabled", True):
             raise PermissionError("public embed disabled")
 
@@ -684,14 +759,9 @@ def build_statuses(window_override: Optional[str] = None) -> List[Dict[str, Any]
     return out
 
 
-def get_cached_statuses(window_override: Optional[str] = None) -> List[Dict[str, Any]]:
+def get_cached_statuses(window_override: Optional[str] = None, force: bool = False) -> List[Dict[str, Any]]:
     override_minutes = normalize_window_override(window_override)
-    conn = connect_ro()
-    try:
-        options = option_map(conn)
-    finally:
-        conn.close()
-
+    options = runtime_options()
     green, yellow = thresholds(options)
     effective_window = window_minutes(options) if override_minutes is None else override_minutes
     key = "|".join(
@@ -705,45 +775,61 @@ def get_cached_statuses(window_override: Optional[str] = None) -> List[Dict[str,
             options.get("group_ratio_setting.group_display", ""),
         ]
     )
-    ttl = refresh_seconds(options)
 
-    def refresh() -> None:
+    def refresh(entry: Dict[str, Any]) -> None:
         try:
             data = build_statuses(window_override) if window_override is not None else build_statuses()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
             with CACHE_READY:
+                entry["error"] = exc
+                entry["retry_after"] = time.time() + STATUS_REFRESH_SECONDS
+                entry["building"] = False
                 CACHE["building"] = False
                 CACHE_READY.notify_all()
-            raise
+            return
         with CACHE_READY:
-            CACHE["key"] = key
-            CACHE["expires_at"] = time.time() + ttl
-            CACHE["data"] = list(data)
-            CACHE["building"] = False
+            entry.update(data=list(data), expires_at=time.time() + STATUS_REFRESH_SECONDS,
+                         retry_after=0.0, building=False, error=None)
+            CACHE.update(key=key, expires_at=entry["expires_at"], data=list(data), building=False)
             CACHE_READY.notify_all()
 
     with CACHE_READY:
-        while True:
-            now = time.time()
-            if CACHE["key"] == key and CACHE["expires_at"] > now:
-                return list(CACHE["data"])
-            # Serve the last snapshot immediately while one request refreshes it.
-            if CACHE["key"] == key and CACHE["data"]:
-                if not CACHE["building"]:
-                    CACHE["building"] = True
-                    threading.Thread(target=refresh, name="model-status-refresh", daemon=True).start()
-                return list(CACHE["data"])
-            if not CACHE["building"]:
-                CACHE["building"] = True
-                break
-            CACHE_READY.wait(timeout=0.5)
+        snapshots = CACHE.setdefault("snapshots", {})
+        entry = snapshots.get(key)
+        if entry is None and CACHE.get("key") == key:
+            entry = {
+                "data": list(CACHE.get("data") or []),
+                "expires_at": float(CACHE.get("expires_at") or 0),
+                "building": bool(CACHE.get("building")),
+                "window_minutes": effective_window,
+                "error": None,
+            }
+            snapshots[key] = entry
+        if entry is None:
+            entry = {"data": [], "expires_at": 0.0, "retry_after": 0.0, "building": False,
+                     "window_minutes": effective_window, "error": None}
+            snapshots[key] = entry
 
-    try:
-        refresh()
-    except Exception:
-        raise
-    with CACHE_READY:
-        return list(CACHE["data"])
+        if not force and entry["expires_at"] > time.time():
+            return list(entry["data"])
+
+        has_stale_data = bool(entry["data"])
+        if not force and entry.get("retry_after", 0.0) > time.time():
+            if has_stale_data:
+                return list(entry["data"])
+            raise RuntimeError("model-status snapshot is temporarily unavailable") from entry.get("error")
+        if not entry["building"]:
+            entry["building"] = True
+            CACHE["building"] = True
+            threading.Thread(target=refresh, args=(entry,), name="model-status-refresh", daemon=True).start()
+        if has_stale_data and not force:
+            return list(entry["data"])
+
+        while entry["building"]:
+            CACHE_READY.wait(timeout=0.5)
+        if entry.get("error") is not None and not entry["data"]:
+            raise RuntimeError("model-status snapshot refresh failed") from entry["error"]
+        return list(entry["data"])
 
 
 def warm_status_cache() -> None:
@@ -753,12 +839,24 @@ def warm_status_cache() -> None:
         logging.getLogger("model-status").warning("initial cache warm failed: %s", type(exc).__name__)
 
 
+def status_refresh_loop() -> None:
+    warm_status_cache()
+    while True:
+        time.sleep(STATUS_REFRESH_SECONDS)
+        try:
+            options = refresh_runtime_options()
+            with CACHE_READY:
+                windows = sorted({entry["window_minutes"] for entry in CACHE.get("snapshots", {}).values()})
+            if not windows:
+                windows = [window_minutes(options)]
+            for minutes in windows:
+                get_cached_statuses(str(minutes), force=True)
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger("model-status").warning("scheduled cache refresh failed: %s", type(exc).__name__)
+
+
 def build_config() -> Dict[str, Any]:
-    conn = connect_ro()
-    try:
-        options = option_map(conn)
-    finally:
-        conn.close()
+    options = runtime_options()
 
     if not opt_bool(options, "enhancement_setting.public_embed_enabled", True):
         raise PermissionError("public embed disabled")
@@ -870,7 +968,8 @@ class Handler(BaseHTTPRequestHandler):
                 "/status/all",
             }:
                 values = parse_qs(parsed.query).get("window", [None])
-                data = get_cached_statuses(values[0])
+                force = parse_qs(parsed.query).get("refresh", ["0"])[0] == "1"
+                data = get_cached_statuses(values[0], force=force)
                 return json_response(self, 200, {"success": True, "message": "", "data": data})
 
             if path in {"/healthz", "/health"}:
@@ -893,7 +992,7 @@ def main() -> None:
         syncer.start()
     except Exception as exc:
         logging.getLogger("pricing-sync").error("scheduler unavailable: %s", type(exc).__name__)
-    threading.Thread(target=warm_status_cache, name="model-status-warmup", daemon=True).start()
+    threading.Thread(target=status_refresh_loop, name="model-status-refresh-loop", daemon=True).start()
     print(f"model-status inject listening on {LISTEN_HOST}:{LISTEN_PORT}, db={DB_PATH}", flush=True)
     try:
         server.serve_forever()

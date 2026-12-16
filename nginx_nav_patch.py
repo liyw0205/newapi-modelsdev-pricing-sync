@@ -11,6 +11,8 @@ from pathlib import Path
 
 START = "# BEGIN newapi-model-status-nav managed injection"
 END = "# END newapi-model-status-nav managed injection"
+EMBED_START = "# BEGIN newapi-model-status-embed-only"
+EMBED_END = "# END newapi-model-status-embed-only"
 SCRIPT_TAG = '<script defer src="/api/enhancements/model-status/nav.js"></script>'
 REPLACE_TAG = 'id="root" translate="no" class="notranslate"></div>'
 
@@ -62,6 +64,34 @@ def inject_block(indent: str) -> str:
     ])
 
 
+def guard_model_status_page(content: str) -> str:
+    insertions = []
+    for server in re.finditer(r"(?m)^(?P<indent>[ \t]*)server\s*\{", content):
+        server_end = block_end(content, server.end() - 1)
+        body_start = server.end()
+        body = content[body_start:server_end - 1]
+        for location in re.finditer(r"(?m)^(?P<indent>[ \t]*)location\s*=\s*/model-status\s*\{", body):
+            location_end = block_end(body, location.end() - 1)
+            location_text = body[location.start():location_end]
+            if not re.search(r"(?m)^\s*alias\s+/usr/share/nginx/html/model-status\.html\s*;", location_text):
+                continue
+            if EMBED_START in location_text:
+                continue
+            inner = location.group("indent") + "    "
+            guard = "\n".join([
+                inner + EMBED_START,
+                inner + 'if ($arg_embed != "1") { return 404; }',
+                inner + EMBED_END,
+            ])
+            insertions.append((body_start + location.end(), guard))
+
+    if not insertions:
+        return content
+    for position, guard in reversed(insertions):
+        content = content[:position] + "\n" + guard + content[position:]
+    return content
+
+
 def write_config(path: Path, content: str, mode: int) -> None:
     with path.open("w", encoding="utf-8") as output:
         output.write(content)
@@ -82,7 +112,13 @@ def update(path: Path, action: str) -> None:
         re.S,
     )
     updated = marker_pattern.sub("", original)
+    embed_guard_pattern = re.compile(
+        r"(?m)^[ \t]*" + re.escape(EMBED_START) + r".*?^[ \t]*" + re.escape(EMBED_END) + r"\n?",
+        re.S,
+    )
+    updated = embed_guard_pattern.sub("", updated)
     if action == "install":
+        updated = guard_model_status_page(updated)
         locations = matching_locations(updated)
         if not locations:
             raise SystemExit("NewAPI server block with its model-status page was not found")

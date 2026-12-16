@@ -89,6 +89,10 @@
     justify-content: flex-end;
   }
 
+  .ms-refresh-row[hidden] {
+    display: none !important;
+  }
+
   .ms-input,
   .ms-select,
   .ms-btn {
@@ -525,12 +529,12 @@
           <option value="success_rate_asc">成功率升序</option>
           <option value="name">名称</option>
         </select>
-        <select class="ms-select" id="ms-channel" aria-label="渠道筛选">
+        <select class="ms-select" id="ms-channel" aria-label="渠道筛选" hidden>
           <option value="">全部渠道</option>
         </select>
       </div>
-      <div class="ms-refresh-row">
-        <button class="ms-btn" id="ms-refresh" type="button">刷新</button>
+      <div class="ms-refresh-row" id="ms-refresh-row" hidden>
+        <button class="ms-btn" id="ms-refresh" type="button" hidden>刷新</button>
       </div>
     </div>
   </div>
@@ -586,14 +590,16 @@
 
 <script>
 (function () {
+  var isEmbedded = new URLSearchParams(window.location.search).get("embed") === "1";
+  if (!isEmbedded) return;
+
   // 同源官方前端 + Futu/增强版后端时保持空字符串即可。
   // 如果 model-status 接口在另一个域名，填完整 origin，例如:
   // apiBase: "https://your-futu-newapi.example.com"
   var CONFIG = {
     apiBase: "",
     configPath: "/api/enhancements/model-status/embed/config",
-    statusPath: "/api/enhancements/model-status/embed/status/all",
-    autoRefresh: true
+    statusPath: "/api/enhancements/model-status/embed/status/all"
   };
 
   var state = {
@@ -602,8 +608,9 @@
     available: true,
     loading: false,
     lastUpdated: null,
-    timer: null,
-    detail: null
+    detail: null,
+    configLoadedAt: 0,
+    isAdmin: false
   };
 
   var els = {
@@ -616,6 +623,7 @@
     channel: document.getElementById("ms-channel"),
     sort: document.getElementById("ms-sort"),
     refresh: document.getElementById("ms-refresh"),
+    refreshRow: document.getElementById("ms-refresh-row"),
     message: document.getElementById("ms-message"),
     grid: document.getElementById("ms-grid"),
     statModels: document.getElementById("ms-stat-models"),
@@ -766,14 +774,31 @@
     });
   }
 
-  function getRefreshMs(config) {
-    var minutes = Number(config && config.refresh_interval_minutes);
-    if (Number.isFinite(minutes) && minutes > 0) {
-      return Math.min(1440, Math.max(30, Math.round(minutes))) * 60 * 1000;
+  function applyPermissions() {
+    els.channel.hidden = !state.isAdmin;
+    els.refresh.hidden = !state.isAdmin;
+    els.refreshRow.hidden = !state.isAdmin;
+    if (state.available && state.statuses.length) render();
+  }
+
+  function loadViewerRole() {
+    return fetchJson("/api/user/self").then(function (profile) {
+      state.isAdmin = Number(profile && profile.role) >= 10;
+    }).catch(function () {
+      state.isAdmin = false;
+    }).then(applyPermissions);
+  }
+
+  function loadConfig() {
+    if (state.config && Date.now() - state.configLoadedAt < 1800000) {
+      return Promise.resolve(state.config);
     }
-    var seconds = Number((config && config.refresh_interval) || 1800);
-    if (!Number.isFinite(seconds) || seconds <= 0) seconds = 1800;
-    return Math.min(86400, Math.max(1800, Math.round(seconds))) * 1000;
+    return fetchJson(CONFIG.configPath).then(function (config) {
+      state.config = config || {};
+      state.configLoadedAt = Date.now();
+      fillWindows(state.config);
+      return state.config;
+    });
   }
 
   function overview(items) {
@@ -996,7 +1021,7 @@
           "</div>" +
           '<div class="ms-status-actions">' +
             '<span class="ms-tag ' + meta.key + '">' + escapeHtml(meta.label) + "</span>" +
-            (channelDetail ? "" :
+            (channelDetail || !state.isAdmin ? "" :
               '<button class="ms-btn ms-icon-btn" type="button" data-view="' + escapeHtml(detailKey) +
                 '" aria-label="查看 ' + escapeHtml(displayName) + ' 的渠道详情" title="查看渠道详情">' +
                 '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -1015,9 +1040,9 @@
             formatNumber(status.error_count || 0) +
           "</div></div>" +
         "</div>" +
-        '<div class="ms-mapping"><span class="ms-mapping-label">映射</span><span>' +
+        (state.isAdmin ? '<div class="ms-mapping"><span class="ms-mapping-label">映射</span><span>' +
           mappingSummary(status.mappings) +
-        "</span></div>" +
+        "</span></div>" : "") +
         renderTimeline(status) +
         '<div class="ms-latency">' +
           "<div>近期平均首字延迟：" + formatRecentFirstResponseTime(status.recent_avg_first_response_time) + "</div>" +
@@ -1101,38 +1126,26 @@
     els.grid.innerHTML = items.map(function (item) { return renderCard(item, false); }).join("");
   }
 
-  function clearTimer() {
-    if (state.timer) {
-      clearInterval(state.timer);
-      state.timer = null;
-    }
-  }
-
-  function scheduleRefresh() {
-    clearTimer();
-    if (!CONFIG.autoRefresh) return;
-    var ms = getRefreshMs(state.config);
-    state.timer = setInterval(loadData, ms);
-  }
-
   function setLoading(loading) {
     state.loading = loading;
     els.root.classList.toggle("ms-loading", !!loading);
     els.refresh.disabled = !!loading;
   }
 
-  function loadData() {
+  function loadData(forceRefresh) {
     if (state.loading) return Promise.resolve();
     setLoading(true);
-    return fetchJson(CONFIG.configPath).then(function (config) {
-      state.config = config || {};
-      fillWindows(state.config);
-      var statusPath = CONFIG.statusPath + "?window=" + encodeURIComponent(state.window);
+    return loadConfig().then(function () {
+      var statusPath = CONFIG.statusPath + "?window=" + encodeURIComponent(state.window) +
+        (forceRefresh && state.isAdmin ? "&refresh=1" : "");
       return fetchJson(statusPath);
     }).then(function (statuses) {
       state.statuses = Array.isArray(statuses) ? statuses : [];
       state.available = true;
-      state.lastUpdated = new Date();
+      var generatedAt = state.statuses.reduce(function (latest, status) {
+        return Math.max(latest, Number(status.generated_at || 0));
+      }, 0);
+      state.lastUpdated = generatedAt ? new Date(generatedAt * 1000) : new Date();
       if (state.config.sort_mode && !els.sort.dataset.userChanged) {
         var mode = state.config.sort_mode;
         if (mode === "name" || mode === "requests_desc" || mode === "success_rate_asc") {
@@ -1143,14 +1156,13 @@
     }).catch(function (err) {
       state.available = false;
       state.config = null;
+      state.configLoadedAt = 0;
       state.statuses = [];
       state.lastUpdated = null;
-      clearTimer();
       render();
       console.warn("[model-status-about]", err && err.message ? err.message : err);
     }).then(function () {
       setLoading(false);
-      scheduleRefresh();
     });
   }
 
@@ -1177,8 +1189,10 @@
     els.sort.dataset.userChanged = "1";
     render();
   });
-  els.refresh.addEventListener("click", loadData);
+  els.refresh.addEventListener("click", function () { loadData(true); });
 
-  loadData();
+  applyPermissions();
+  loadViewerRole();
+  loadData(false);
 })();
 </script>
